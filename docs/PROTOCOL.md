@@ -1,0 +1,66 @@
+# Pinco BLE 프로토콜 — PoC v1
+
+상태: 더미 PoC용 초안. 실제 알림 필드는 PoC 통과 후 추가한다. 이 문서가 Android(Kotlin)와 macOS(Swift) 구현의 유일한 계약이다.
+
+## 원칙: 자원 최소화
+- 이벤트가 있을 때만 무선을 쓴다. heartbeat, polling, wake lock, 주기 타이머 없음.
+- Galaxy 발견 신호(advertising)는 연결이 없을 때만, `ADVERTISE_MODE_LOW_POWER`, `ADVERTISE_TX_POWER_LOW`(실측 후 조정)로 보낸다. 구독이 확보되면 즉시 중단한다.
+- 발견 신호에는 서비스 UUID만 넣는다. 기기 이름, 제조사 데이터, 알림 내용 없음.
+- 외부 라이브러리 없음. JSON은 Android `org.json`, macOS `JSONSerialization`/`Codable`.
+
+## GATT
+
+| 항목 | UUID | 속성 | 권한(Galaxy GATT Server) |
+|---|---|---|---|
+| Service | `2065DDB6-FA24-45AF-BB0C-B9E1332A36A9` | primary | — |
+| TX (Galaxy→Mac) | `11544672-5378-458A-90DC-28820E78CAA1` | Indicate | CCCD: `PERMISSION_READ_ENCRYPTED_MITM \| PERMISSION_WRITE_ENCRYPTED_MITM` |
+| RX (Mac→Galaxy) | `9A21F2BB-EA39-45A9-BBAE-5DE3BF9E73BA` | Write (with response) | `PERMISSION_WRITE_ENCRYPTED_MITM` |
+
+- 암호화 없이 구독/쓰기가 시도되면 거절되고 페어링이 시작되는지가 PoC 검증 항목이다. 동작하지 않으면 권한을 `*_ENCRYPTED`로 낮춘 결과도 기록한다.
+- Galaxy는 `onNotificationSent` 콜백을 받은 뒤에만 다음 조각을 보낸다(연결당 동시 1개).
+
+## 프레임 (모든 TX/RX 값 공통)
+
+```
+offset 0  u8   version   = 1
+offset 1  u8   flags     = 0 (예약)
+offset 2  u16  msgId     big-endian, 송신 측이 연결과 무관하게 1씩 증가(0xFFFF 다음 0)
+offset 4  u16  index     big-endian, 0부터
+offset 6  u16  count     big-endian, 이 메시지의 전체 조각 수(1 이상)
+offset 8  ...  payload   메시지 UTF-8 바이트의 index번째 조각
+```
+
+- 값 최대 길이: Galaxy TX는 `min(MTU − 3, 512)`(MTU 통지 없으면 23 − 3 = 20), Mac RX는 `min(maximumWriteValueLength(for: .withResponse), 512)`. 조각 payload 최대 = 값 최대 길이 − 8.
+- 두 방향 모두 한 번에 메시지 하나만, index 0부터 순서대로 보낸다. 모든 조각의 payload는 비어 있지 않다.
+- `flags`는 0, `count`는 1~4096, 누적 payload는 4096바이트 이하. 위반 시 그 메시지를 폐기한다.
+- 수신 측은 미완성 메시지를 하나만 가진다. 새 index 0이 오면 이전 미완성을 버리고 대체한다. 기대한 다음 index가 아닌 조각(중복·순서 오류), 같은 메시지에서 msgId·count 변경, version 불일치는 그 메시지를 폐기한다.
+- 재조립 만료: 첫 조각(index 0) 수신 시각부터 5초. 연결이 끊기면 미완성을 버린다.
+- 재조립이 끝난 뒤에만 strict UTF-8 디코딩(잘못된 바이트는 폐기, 대체 문자 금지)과 JSON 파싱을 한다.
+- RX의 ATT Write 응답은 "조각 수신 확인"일 뿐이다. Galaxy는 마지막 조각에서 구문·범위 오류가 있거나 SEND 처리 중 새 SEND가 오면 GATT 오류 응답을 돌려준다.
+- HELLO는 보호된 CCCD 구독 성공 직후 1회 보내며, 앱 수준 인증의 증거가 아니다.
+
+## 메시지 (재조립된 UTF-8 JSON)
+
+공통 필드: `v`(=1), `t`(종류), `ts`(송신 시각, epoch ms).
+
+| t | 방향 | 추가 필드 | 의미 |
+|---|---|---|---|
+| `DUMMY` | Galaxy→Mac | `seq`(int), `body`(string) | 더미 알림. `seq`는 앱 프로세스 시작 후 1부터 계속 증가한다. Mac은 수신 시각과 `ts` 차이(기기 간 시계 차 포함), seq 누락·중복을 기록한다. |
+| `SEND` | Mac→Galaxy | `n`(int, 1~200), `size`(int, body 바이트 목표, 0~3500), `text`(`"ascii"`\|`"ko"`\|`"emoji"`) | PoC 자동 시험용. Galaxy가 DUMMY를 n개 연속 전송한다. body는 완전한 코드포인트(ascii 1B, 한글 3B, emoji 4B)를 반복해 `size` 이하 최대 길이로 만든다. |
+| `HELLO` | Galaxy→Mac | `app`(string, 버전) | 구독 직후 1회. Mac은 이 메시지를 받아야 "연결됨"으로 표시한다. |
+
+예시:
+```json
+{"v":1,"t":"DUMMY","ts":1797559200000,"seq":7,"body":"안녕하세요 🙂"}
+```
+
+## 테스트 벡터
+
+| 이름 | 입력 | 기대 |
+|---|---|---|
+| 단일 조각 | MTU 185, body `"hi"` | count=1 |
+| 최소 MTU | MTU 23(값 20, payload 12), body `"안녕하세요 🙂"` | 한글·이모지 바이트가 조각 경계에서 잘려도 재조립 후 원문 일치 |
+| 상한 | 재조립 4096바이트 | 수락 |
+| 상한 초과 | 4097바이트 | 송신 측이 보내지 않음, 수신 측이 폐기 |
+| 잘못된 index | index=count | 해당 msgId 폐기, 연결 유지 |
+| 조각 중 단절 | 3조각 중 2개 수신 후 연결 끊김 | 미완성 폐기, 재연결 후 새 메시지 정상 |

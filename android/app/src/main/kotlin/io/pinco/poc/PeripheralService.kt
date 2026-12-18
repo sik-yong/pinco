@@ -198,11 +198,7 @@ class PeripheralService : Service() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) = dispatch {
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 linkMtus.remove(device)
-                if (peer == device) {
-                    resetConnection()
-                    PocStatus.update("Mac 연결 대기 중")
-                    startAdvertising()
-                }
+                if (peer == device) releaseSubscription()
             }
         }
 
@@ -252,7 +248,12 @@ class PeripheralService : Service() {
                 PocStatus.note("ATT MTU ${linkMtus[device] ?: 23}")
                 sendMessage(gatt, device, message("HELLO").put("app", APP_VERSION))
             } else if (disable && peer == device) {
-                disconnect(gatt, device, "구독 해제")
+                if (outgoing != null || batch != null) {
+                    disconnect(gatt, device, "전송 중 구독 해제")
+                } else {
+                    // The OS can keep the BLE link alive after the Mac app unsubscribes.
+                    releaseSubscription()
+                }
             }
         }
 
@@ -319,11 +320,15 @@ class PeripheralService : Service() {
         val now = SystemClock.elapsedRealtime()
         if (frame[4].toInt() == 0 && frame[5].toInt() == 0) {
             clearAssembly()
-            receiving = InboundMessage(now + ASSEMBLY_TIMEOUT_MS)
-            main.postDelayed(expireAssembly, ASSEMBLY_TIMEOUT_MS)
+            receiving = InboundMessage()
         }
         val complete = requireNotNull(receiving).accept(frame, now)
-        if (complete != null) clearAssembly()
+        if (complete != null) {
+            clearAssembly()
+        } else {
+            main.removeCallbacks(expireAssembly)
+            main.postDelayed(expireAssembly, ASSEMBLY_TIMEOUT_MS)
+        }
         return complete
     }
 
@@ -412,6 +417,12 @@ class PeripheralService : Service() {
         clearAssembly()
         outgoing = null
         batch = null
+    }
+
+    private fun releaseSubscription() {
+        resetConnection()
+        PocStatus.update("Mac 연결 대기 중")
+        startAdvertising()
     }
 
     private fun closeServer() {

@@ -30,12 +30,12 @@ public struct Reassembler {
     private var count = 0
     private var next = 0
     private var buffer: [UInt8] = []
-    private var started: TimeInterval?
+    private var lastAt: TimeInterval?  // 마지막 정상 조각 시각
     public let timeout: TimeInterval
 
     public init(timeout: TimeInterval = 5) { self.timeout = timeout }
 
-    public mutating func reset() { started = nil; buffer = [] }
+    public mutating func reset() { lastAt = nil; buffer = [] }
 
     /// 조각 하나를 받는다. 메시지가 완성되면 원문 바이트를 돌려준다.
     /// now: 단조 증가 시각(초). 벽시계 변경에 영향받지 않도록 systemUptime을 쓴다.
@@ -49,14 +49,15 @@ public struct Reassembler {
         guard (1...Frame.maxMessage).contains(total), index < total else { reset(); return nil }
 
         if index == 0 {
-            msgId = id; count = total; next = 0; buffer = []; started = now
+            msgId = id; count = total; next = 0; buffer = []
         } else {
-            guard let s = started, now - s < timeout,
+            guard let last = lastAt, now - last < timeout,
                   id == msgId, total == count, index == next else { reset(); return nil }
         }
         buffer += b[Frame.headerSize...]
         guard buffer.count <= Frame.maxMessage else { reset(); return nil }
         next += 1
+        lastAt = now
         guard next == count else { return nil }
         let done = Data(buffer)
         reset()

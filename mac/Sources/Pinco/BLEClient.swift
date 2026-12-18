@@ -27,6 +27,7 @@ final class BLEClient: NSObject, ObservableObject {
     private var target: CBPeripheral?
     private var closing: CBPeripheral?
     private var scanDelay: TimeInterval = 0   // 정리가 끝난 뒤 스캔까지 기다릴 시간
+    private var reusedLink = false            // 유지된 연결을 쓴 뒤 HELLO 성공이나 스캔 발견 전까지 true
     private var tx: CBCharacteristic?
     private var rx: CBCharacteristic?
     private var reassembler = Reassembler()
@@ -45,8 +46,22 @@ final class BLEClient: NSObject, ObservableObject {
 
     private func scan() {
         guard central.state == .poweredOn else { return }
+        // 앱이 꺼진 뒤에도 macOS가 링크를 20초 넘게 유지할 수 있다. 그동안 Galaxy는 발견 신호를 보내지
+        // 않을 수 있으므로, 이미 연결된 기기가 있으면 스캔 없이 바로 쓴다.
+        // 다른 앱이 잡은 링크도 목록에 남으므로, 재사용이 실패한 다음에는 반드시 실제 스캔을 한다.
+        if !reusedLink, let p = central.retrieveConnectedPeripherals(withServices: [Self.service]).first {
+            reusedLink = true
+            note("유지된 연결 사용")
+            return adopt(p)
+        }
         state = .scanning
         central.scanForPeripherals(withServices: [Self.service])
+    }
+
+    private func adopt(_ p: CBPeripheral) {
+        target = p
+        p.delegate = self
+        connect(p)
     }
 
     private func connect(_ p: CBPeripheral) {
@@ -149,6 +164,7 @@ final class BLEClient: NSObject, ObservableObject {
         case (.handshaking, .hello(let app)):
             timer?.invalidate()
             retryDelay = 2
+            reusedLink = false
             state = .connected
             note("연결됨 (Galaxy \(app))")
         case (.handshaking, _):
@@ -195,10 +211,9 @@ extension BLEClient: CBCentralManagerDelegate {
                         advertisementData: [String: Any], rssi: NSNumber) {
         guard state == .scanning, target == nil else { return }
         c.stopScan()
+        reusedLink = false
         note("Galaxy 발견 (RSSI \(rssi))")
-        target = p
-        p.delegate = self
-        connect(p)
+        adopt(p)
     }
 
     func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
@@ -230,6 +245,12 @@ extension BLEClient: CBCentralManagerDelegate {
 }
 
 extension BLEClient: CBPeripheralDelegate {
+    /// Pinco GATT 서비스 변경. Galaxy 앱이 재시작돼도 무선 링크가 남으면 끊김 콜백이 오지 않으므로 여기서 다시 연결한다.
+    func peripheral(_ p: CBPeripheral, didModifyServices invalidated: [CBService]) {
+        guard p === target, invalidated.contains(where: { $0.uuid == Self.service }) else { return }
+        reconnectLater("Pinco 서비스 변경됨")
+    }
+
     func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
         guard p === target, state == .handshaking else { return }
         guard error == nil, let s = p.services?.first(where: { $0.uuid == Self.service })

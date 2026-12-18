@@ -63,11 +63,16 @@ final class FrameTests: XCTestCase {
         XCTAssertEqual(r.accept(b[1]).flatMap(strictUTF8), "xy")
     }
 
-    func testTimeoutFromFirstChunk() {
-        let f = Frame.split(Data("ab".utf8), msgId: 1, maxValueLength: 9)!
+    func testTimeoutFromLastChunk() {
+        let f = Frame.split(Data("abc".utf8), msgId: 1, maxValueLength: 9)!
         var r = Reassembler()
         _ = r.accept(f[0], now: 100)
-        XCTAssertNil(r.accept(f[1], now: 105))
+        XCTAssertNil(r.accept(f[1], now: 105))  // 5초 공백 → 폐기
+        XCTAssertNil(r.accept(f[2], now: 105))
+
+        _ = r.accept(f[0], now: 200)
+        _ = r.accept(f[1], now: 204)
+        XCTAssertEqual(r.accept(f[2], now: 208), Data("abc".utf8))  // 총 8초라도 공백이 5초 미만이면 완성
     }
 
     func testStrictUTF8RejectsInvalid() {

@@ -38,14 +38,17 @@ internal class OutboundMessage(
     }
 }
 
-internal class InboundMessage(private val deadlineMs: Long) {
+internal class InboundMessage {
     private val bytes = ByteArrayOutputStream()
     private var id = -1
     private var count = 0
     private var nextIndex = 0
+    private var lastAcceptedAtMs: Long? = null
 
     fun accept(frame: ByteArray, nowMs: Long): ByteArray? {
-        require(nowMs < deadlineMs && frame.size in (HEADER_SIZE + 1)..MAX_VALUE_SIZE)
+        val lastAccepted = lastAcceptedAtMs
+        require(lastAccepted == null || nowMs - lastAccepted < ASSEMBLY_TIMEOUT_MS)
+        require(frame.size in (HEADER_SIZE + 1)..MAX_VALUE_SIZE)
         val header = ByteBuffer.wrap(frame)
         require(header.get().toInt() == 1 && header.get().toInt() == 0)
         val messageId = header.short.toInt() and 0xffff
@@ -61,6 +64,7 @@ internal class InboundMessage(private val deadlineMs: Long) {
         require(bytes.size() + length <= MAX_MESSAGE_SIZE)
         bytes.write(frame, HEADER_SIZE, length)
         nextIndex++
+        lastAcceptedAtMs = nowMs
         return if (nextIndex == count) bytes.toByteArray() else null
     }
 }

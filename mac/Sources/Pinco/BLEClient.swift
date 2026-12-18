@@ -1,0 +1,270 @@
+import AppKit
+import CoreBluetooth
+import PincoCore
+
+/// A안 Central.
+/// 자원 원칙: 연결된 뒤에는 타이머·폴링이 없다. 끊기면 OS 대기 연결(컨트롤러가 처리, 저전력)을 먼저 쓴다.
+/// 상태 원칙: 모든 콜백은 "현재 대상(target)인지"를 가장 먼저 확인한다. 취소는 비동기이므로
+/// 취소한 기기는 closing에 두고, 그 결과 콜백을 받은 뒤에만 다시 스캔한다.
+final class BLEClient: NSObject, ObservableObject {
+    enum State: String {
+        case off = "Bluetooth 꺼짐", unauthorized = "Bluetooth 권한 필요"
+        case scanning = "Galaxy 찾는 중", connecting = "연결 중", handshaking = "보안 연결 확인 중"
+        case waiting = "잠시 후 다시 연결", connected = "연결됨"
+    }
+
+    static let service = CBUUID(string: "2065DDB6-FA24-45AF-BB0C-B9E1332A36A9")
+    static let txUUID = CBUUID(string: "11544672-5378-458A-90DC-28820E78CAA1")
+    static let rxUUID = CBUUID(string: "9A21F2BB-EA39-45A9-BBAE-5DE3BF9E73BA")
+
+    @Published private(set) var state: State = .off
+    @Published private(set) var log: [String] = []
+    @Published private(set) var batch: Batch?
+
+    var onDummy: ((Int64, String) -> Void)?
+
+    private var central: CBCentralManager!
+    private var target: CBPeripheral?
+    private var closing: CBPeripheral?
+    private var scanDelay: TimeInterval = 0   // 정리가 끝난 뒤 스캔까지 기다릴 시간
+    private var tx: CBCharacteristic?
+    private var rx: CBCharacteristic?
+    private var reassembler = Reassembler()
+    private var msgId: UInt16 = 0
+    private var timer: Timer?          // 한 번에 하나: 연결 대기 fallback / 핸드셰이크 기한 / 정리 대기 / 재시도 대기
+    private var batchTimer: Timer?     // 활성 배치의 무응답 기한
+    private var pendingFrames: [Data] = []
+    private var retryDelay: TimeInterval = 2
+
+    override init() {
+        super.init()
+        central = CBCentralManager(delegate: self, queue: nil)
+    }
+
+    // MARK: 연결 흐름
+
+    private func scan() {
+        guard central.state == .poweredOn else { return }
+        state = .scanning
+        central.scanForPeripherals(withServices: [Self.service])
+    }
+
+    private func connect(_ p: CBPeripheral) {
+        state = .connecting
+        central.connect(p)
+        // 30초 안에 안 붙으면 Galaxy 주소가 바뀌었을 수 있으니 대상을 버리고 스캔한다.
+        arm(30) { $0.close("30초 내 연결 안 됨 → 다시 찾기", scanAfter: 0) }
+    }
+
+    /// 오류 뒤 재연결. 승인 대기 등으로 반복 실패해도 즉시 재시도하지 않도록 간격을 늘린다.
+    private func reconnectLater(_ reason: String) {
+        guard target != nil else { return }
+        let delay = retryDelay
+        retryDelay = min(retryDelay * 2, 60)
+        close("\(reason) → \(Int(delay))초 후 재시도", scanAfter: delay)
+    }
+
+    private func close(_ reason: String, scanAfter delay: TimeInterval) {
+        guard let p = target else { return }
+        note(reason)
+        target = nil
+        resetLink()
+        state = .waiting
+        scanDelay = delay
+        guard p.state != .disconnected else { return finishClose() }
+        closing = p
+        central.cancelPeripheralConnection(p)
+        // 연결 대기 중 취소는 콜백이 온다는 보장을 확인하지 못해 5초 상한을 둔다.
+        arm(5) { $0.finishClose() }
+    }
+
+    private func finishClose() {
+        closing = nil
+        timer?.invalidate()
+        if scanDelay > 0 { arm(scanDelay) { $0.scan() } } else { scan() }
+    }
+
+    private func resetLink() {
+        timer?.invalidate()
+        tx = nil; rx = nil
+        reassembler.reset()
+        endBatch()
+    }
+
+    private func arm(_ seconds: TimeInterval, _ action: @escaping (BLEClient) -> Void) {
+        timer?.invalidate()
+        timer = Timer.scheduledTimer(withTimeInterval: seconds, repeats: false) { [weak self] _ in
+            if let self { action(self) }
+        }
+    }
+
+    // MARK: 시험 배치 (한 번에 하나)
+
+    func requestDummies(n: Int, size: Int, text: String) {
+        guard state == .connected, batch?.finished ?? true, let p = target else { return }
+        let json: [String: Any] = ["v": 1, "t": "SEND", "ts": epochMs(), "n": n, "size": size, "text": text]
+        msgId &+= 1
+        // .withResponse 최대값은 long write(prepare/execute)를 포함하므로 쓰지 않는다.
+        // .withoutResponse 최대값 = ATT MTU − 3 → 조각 하나가 단일 ATT Write에 들어간다.
+        guard let data = try? JSONSerialization.data(withJSONObject: json),
+              let frames = Frame.split(data, msgId: msgId,
+                                       maxValueLength: p.maximumWriteValueLength(for: .withoutResponse))
+        else { return }
+        batch = Batch(expected: n)
+        pendingFrames = frames
+        note("시험 요청 \(n)개 · \(size)B · \(text)")
+        writeNextFrame()
+        armBatchDeadline()
+    }
+
+    /// didWrite 응답을 받을 때마다 다음 조각 하나만 보낸다.
+    private func writeNextFrame() {
+        guard let p = target, let rx, !pendingFrames.isEmpty else { return }
+        p.writeValue(pendingFrames.removeFirst(), for: rx, type: .withResponse)
+    }
+
+    /// 마지막 조각 수신(또는 요청) 후 5초 동안 아무것도 오지 않으면 배치를 끝낸다.
+    /// 늦게 온 DUMMY를 다음 배치와 구분할 ID가 없으므로 연결도 새로 맺는다.
+    private func armBatchDeadline() {
+        batchTimer?.invalidate()
+        batchTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: false) { [weak self] _ in
+            self?.reconnectLater("시험 응답 없음")
+        }
+    }
+
+    private func endBatch() {
+        batchTimer?.invalidate()
+        batchTimer = nil
+        pendingFrames = []
+        guard var b = batch, !b.finished else { return }
+        b.finished = true
+        batch = b
+        note("시험 종료: 수신 \(b.received)/\(b.expected), 누락 \(b.missing), 중복 \(b.duplicates)")
+    }
+
+    // MARK: 수신
+
+    private func handle(_ data: Data) {
+        switch (state, Inbound(data)) {
+        case (.handshaking, .hello(let app)):
+            timer?.invalidate()
+            retryDelay = 2
+            state = .connected
+            note("연결됨 (Galaxy \(app))")
+        case (.handshaking, _):
+            reconnectLater("잘못된 첫 메시지")
+        case (.connected, .dummy(let seq, let ts, let body)):
+            if var b = batch, !b.finished {
+                b.record(seq: seq, latencyMs: epochMs() - ts)
+                batch = b
+                if b.received == b.expected { endBatch() }
+            }
+            onDummy?(seq, body)
+        default:
+            note("잘못된 메시지 폐기")
+        }
+    }
+
+    private func note(_ s: String) {
+        let f = DateFormatter()
+        f.dateFormat = "HH:mm:ss"
+        log = Array((log + ["\(f.string(from: Date()))  \(s)"]).suffix(5))
+    }
+
+    private func epochMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
+}
+
+extension BLEClient: CBCentralManagerDelegate {
+    func centralManagerDidUpdateState(_ c: CBCentralManager) {
+        switch c.state {
+        case .poweredOn: scan()
+        case .unauthorized: lostRadio(.unauthorized)
+        default: lostRadio(.off)
+        }
+    }
+
+    /// 무선이 꺼지면 기존 기기 객체를 더 쓰지 않고, 켜진 뒤 다시 찾는다.
+    private func lostRadio(_ s: State) {
+        target = nil
+        closing = nil
+        resetLink()
+        state = s
+    }
+
+    func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral,
+                        advertisementData: [String: Any], rssi: NSNumber) {
+        guard state == .scanning, target == nil else { return }
+        c.stopScan()
+        note("Galaxy 발견 (RSSI \(rssi))")
+        target = p
+        p.delegate = self
+        connect(p)
+    }
+
+    func centralManager(_ c: CBCentralManager, didConnect p: CBPeripheral) {
+        guard p === target else { return }
+        resetLink()
+        state = .handshaking
+        // 연결부터 HELLO까지 일회성 기한. 페어링 확인 창을 누를 시간을 포함한다.
+        arm(30) { $0.reconnectLater("보안 연결 확인 시간 초과") }
+        p.discoverServices([Self.service])
+    }
+
+    func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
+        if p === closing { return finishClose() }
+        guard p === target else { return }
+        reconnectLater("연결 실패: \(error?.localizedDescription ?? "-")")
+    }
+
+    func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
+        if p === closing { return finishClose() }
+        guard p === target else { return }
+        if state == .connected {
+            resetLink()
+            note("끊김: \(error?.localizedDescription ?? "정상 종료") → 범위에 돌아오면 자동 연결")
+            connect(p)  // OS 대기 연결
+        } else {
+            reconnectLater("연결 확인 전 끊김")  // 즉시 재시도 루프 방지
+        }
+    }
+}
+
+extension BLEClient: CBPeripheralDelegate {
+    func peripheral(_ p: CBPeripheral, didDiscoverServices error: Error?) {
+        guard p === target, state == .handshaking else { return }
+        guard error == nil, let s = p.services?.first(where: { $0.uuid == Self.service })
+        else { return reconnectLater("Pinco 서비스 없음") }
+        p.discoverCharacteristics([Self.txUUID, Self.rxUUID], for: s)
+    }
+
+    func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
+        guard p === target, state == .handshaking else { return }
+        tx = s.characteristics?.first { $0.uuid == Self.txUUID }
+        rx = s.characteristics?.first { $0.uuid == Self.rxUUID }
+        guard error == nil, let tx, rx != nil else { return reconnectLater("Pinco 특성 없음") }
+        p.setNotifyValue(true, for: tx)
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor ch: CBCharacteristic, error: Error?) {
+        guard p === target, ch === tx else { return }
+        if let error { return reconnectLater("구독 거절: \(error.localizedDescription)") }
+        if !ch.isNotifying { return reconnectLater("구독 해제됨") }
+        note("구독 성공, Galaxy 응답 대기")
+    }
+
+    func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
+        guard p === target, ch === tx else { return }
+        if let error { return reconnectLater("수신 오류: \(error.localizedDescription)") }
+        guard let v = ch.value else { return }
+        batchTimer?.fireDate = Date(timeIntervalSinceNow: 5)  // 긴 메시지는 조각이 오는 동안 기한을 늘린다
+        if let m = reassembler.accept(v) { handle(m) }
+    }
+
+    func peripheral(_ p: CBPeripheral, didWriteValueFor ch: CBCharacteristic, error: Error?) {
+        guard p === target, ch === rx else { return }
+        if let error {
+            return reconnectLater("시험 요청 거절: \(error.localizedDescription)")
+        }
+        writeNextFrame()
+    }
+}

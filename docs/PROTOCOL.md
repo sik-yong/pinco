@@ -30,7 +30,7 @@ offset 6  u16  count     big-endian, 이 메시지의 전체 조각 수(1 이상
 offset 8  ...  payload   메시지 UTF-8 바이트의 index번째 조각
 ```
 
-- 값 최대 길이: Galaxy TX는 `min(MTU − 3, 512)`(MTU 통지 없으면 23 − 3 = 20), Mac RX는 `min(maximumWriteValueLength(for: .withResponse), 512)`. 조각 payload 최대 = 값 최대 길이 − 8.
+- 값 최대 길이: Galaxy TX는 `min(MTU − 3, 512)`(MTU 통지 없으면 23 − 3 = 20), Mac RX는 `min(maximumWriteValueLength(for: .withoutResponse), 512)`(= ATT MTU − 3; `.withResponse` 값은 long write를 포함하므로 사용 금지). Galaxy RX는 prepare/execute write를 거절한다. 조각 payload 최대 = 값 최대 길이 − 8.
 - 두 방향 모두 한 번에 메시지 하나만, index 0부터 순서대로 보낸다. 모든 조각의 payload는 비어 있지 않다.
 - `flags`는 0, `count`는 1~4096, 누적 payload는 4096바이트 이하. 위반 시 그 메시지를 폐기한다.
 - 수신 측은 미완성 메시지를 하나만 가진다. 새 index 0이 오면 이전 미완성을 버리고 대체한다. 기대한 다음 index가 아닌 조각(중복·순서 오류), 같은 메시지에서 msgId·count 변경, version 불일치는 그 메시지를 폐기한다.
@@ -53,6 +53,9 @@ offset 8  ...  payload   메시지 UTF-8 바이트의 index번째 조각
 ```json
 {"v":1,"t":"DUMMY","ts":1797559200000,"seq":7,"body":"안녕하세요 🙂"}
 ```
+
+- 정수 필드는 JSON 정수만 허용한다(Bool·실수 거절). `ts`는 0~253402300799999, `seq`는 1 이상. 필수 필드가 없거나 범위를 벗어난 메시지는 폐기하고 집계하지 않는다.
+- 지연 통계(중앙값·p95)는 nearest-rank, 즉 정렬한 값의 `ceil(p/100 × n)`번째 실제 측정값이다. 보간하지 않는다.
 
 ## 테스트 벡터
 

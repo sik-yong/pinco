@@ -1,0 +1,61 @@
+import Foundation
+
+/// Galaxy→Mac 메시지. 필수 필드가 하나라도 없거나 형식·범위가 틀리면 nil.
+public enum Inbound: Equatable {
+    case hello(app: String)
+    case dummy(seq: Int64, ts: Int64, body: String)
+
+    /// epoch ms 허용 범위(1970~9999년). 이 안에서는 시각끼리 빼도 overflow가 없다.
+    static let timeRange: ClosedRange<Int64> = 0...253_402_300_799_999
+
+    public init?(_ data: Data) {
+        guard strictUTF8(data) != nil,
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              integer(obj["v"]) == 1,
+              let ts = integer(obj["ts"]), Self.timeRange.contains(ts)
+        else { return nil }
+        switch obj["t"] as? String {
+        case "HELLO":
+            guard let app = obj["app"] as? String else { return nil }
+            self = .hello(app: app)
+        case "DUMMY":
+            guard let seq = integer(obj["seq"]), seq >= 1, let body = obj["body"] as? String else { return nil }
+            self = .dummy(seq: seq, ts: ts, body: body)
+        default:
+            return nil
+        }
+    }
+}
+
+/// JSON 정수만 받는다. Foundation은 true를 1로 바꿔 주므로 Bool과 실수는 따로 걸러낸다.
+private func integer(_ value: Any?) -> Int64? {
+    guard let n = value as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), !CFNumberIsFloatType(n)
+    else { return nil }
+    return n as? Int64
+}
+
+/// 시험 배치 하나의 수신 통계. 지연에는 두 기기의 시계 차이가 포함된다.
+public struct Batch {
+    public let expected: Int
+    public var finished = false
+    private var seqs = Set<Int64>()
+    public private(set) var duplicates = 0
+    private var latencies: [Int64] = []
+
+    public init(expected: Int) { self.expected = expected }
+
+    public mutating func record(seq: Int64, latencyMs: Int64) {
+        if !seqs.insert(seq).inserted { duplicates += 1; return }
+        latencies.append(latencyMs)
+    }
+
+    public var received: Int { seqs.count }
+    /// 진행 중에는 "대기", 끝난 뒤에는 "누락"으로 해석한다.
+    public var missing: Int { max(expected - received, 0) }
+
+    /// nearest-rank: 정렬한 값의 ceil(percent/100 × n)번째. 보간하지 않으므로 항상 실제 측정값이다.
+    public func percentile(_ percent: Int) -> Int64? {
+        guard !latencies.isEmpty, (1...100).contains(percent) else { return nil }
+        return latencies.sorted()[(percent * latencies.count + 99) / 100 - 1]
+    }
+}

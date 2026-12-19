@@ -58,6 +58,7 @@ class PeripheralService : Service() {
     private val linkMtus = mutableMapOf<BluetoothDevice, Int>()
     private var advertiser: BluetoothLeAdvertiser? = null
     private var advertising: AdvertiseCallback? = null
+    private var boost: AdvertiseCallback? = null
     private var receiving: InboundMessage? = null
     private val expireAssembly = Runnable { receiving = null }
     private var outgoing: OutboundMessage? = null
@@ -151,7 +152,10 @@ class PeripheralService : Service() {
         val callback = object : AdvertiseCallback() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
                 main.post {
-                    if (advertising === this && peer == null) PocStatus.update("Mac 연결 대기 중")
+                    if (advertising === this && peer == null) {
+                        PocStatus.update("Mac 연결 대기 중")
+                        withPermission { startBoost(radio) }
+                    }
                 }
             }
 
@@ -164,21 +168,61 @@ class PeripheralService : Service() {
             }
         }
         advertising = callback
+        if (!advertise(radio, AdvertiseSettings.ADVERTISE_MODE_LOW_POWER, 0, callback)) advertising = null
+    }
+
+    /**
+     * 끊긴 직후 30초만 자주 보내 Mac이 빨리 찾게 한다. 앱 타이머는 기기가 잠들면 멈추므로
+     * 종료는 Bluetooth 스택의 timeout에 맡긴다. 실패해도 저전력 신호는 계속된다.
+     */
+    private fun startBoost(radio: BluetoothLeAdvertiser) {
+        val fast = object : AdvertiseCallback() {
+            override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
+                main.post { if (boost === this) PocStatus.note("빠른 발견 신호 시작") }
+            }
+
+            override fun onStartFailure(errorCode: Int) {
+                main.post {
+                    if (boost === this) {
+                        boost = null
+                        PocStatus.note("빠른 발견 신호 실패 ($errorCode)")
+                        // 시작에 실패해도 프레임워크에 콜백이 남으므로 직접 지운다.
+                        withPermission { radio.stopAdvertising(this) }
+                    }
+                }
+            }
+        }
+        boost = fast
+        if (!advertise(radio, AdvertiseSettings.ADVERTISE_MODE_BALANCED, BOOST_MS, fast)) boost = null
+    }
+
+    /** Bluetooth가 꺼지는 중이면 false. 이어지는 OFF/ON 브로드캐스트가 정리하고 다시 시작한다. */
+    private fun advertise(
+        radio: BluetoothLeAdvertiser, mode: Int, timeoutMs: Int, callback: AdvertiseCallback,
+    ): Boolean = try {
         radio.startAdvertising(
             AdvertiseSettings.Builder()
                 .setConnectable(true)
-                .setAdvertiseMode(AdvertiseSettings.ADVERTISE_MODE_LOW_POWER)
+                .setAdvertiseMode(mode)
+                .setTimeout(timeoutMs)
                 .setTxPowerLevel(AdvertiseSettings.ADVERTISE_TX_POWER_LOW)
                 .build(),
             AdvertiseData.Builder().addServiceUuid(ParcelUuid(SERVICE_UUID)).build(),
             callback,
         )
+        true
+    } catch (_: IllegalStateException) {
+        PocStatus.note("Bluetooth가 꺼져 발견 신호를 시작하지 못함")
+        false
     }
 
     private fun stopAdvertising() {
         val callback = advertising ?: return
+        val fast = boost
         advertising = null
+        boost = null
         advertiser?.stopAdvertising(callback)
+        if (fast != null) advertiser?.stopAdvertising(fast)
     }
 
     private fun callback(epoch: Int) = object : BluetoothGattServerCallback() {
@@ -474,6 +518,7 @@ class PeripheralService : Service() {
     }
 
     private companion object {
+        const val BOOST_MS = 30_000
         var nextId = 0
         var sequence = 0L
     }

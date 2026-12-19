@@ -4,7 +4,7 @@
 
 ## 원칙: 자원 최소화
 - 이벤트가 있을 때만 무선을 쓴다. heartbeat, polling, wake lock, 주기 타이머 없음.
-- Galaxy 발견 신호(advertising)는 연결이 없을 때만, `ADVERTISE_MODE_LOW_POWER`, `ADVERTISE_TX_POWER_LOW`(실측 후 조정)로 보낸다. 구독이 확보되면 즉시 중단한다.
+- Galaxy 발견 신호(advertising)는 구독한 Mac이 없을 때만, `ADVERTISE_MODE_LOW_POWER`, `ADVERTISE_TX_POWER_LOW`(실측 후 조정)로 보낸다. 이 신호가 시작된 뒤 첫 30초는 `ADVERTISE_MODE_BALANCED` 신호를 함께 보내며, 종료는 Bluetooth 스택의 timeout에 맡긴다. 구독이 확보되면 둘 다 즉시 중단한다.
 - 발견 신호에는 서비스 UUID만 넣는다. 기기 이름, 제조사 데이터, 알림 내용 없음.
 - 외부 라이브러리 없음. JSON은 Android `org.json`, macOS `JSONSerialization`/`Codable`.
 

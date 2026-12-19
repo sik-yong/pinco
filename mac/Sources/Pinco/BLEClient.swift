@@ -30,6 +30,7 @@ final class BLEClient: NSObject, ObservableObject {
     private var reusedLink = false            // 유지된 연결을 쓴 뒤 HELLO 성공이나 스캔 발견 전까지 true
     private var discovering: CBService?       // 특성 탐색을 요청한 서비스. 이 객체의 응답만 한 번 받는다
     private var rediscovered = false          // 같은 링크에서 서비스를 다시 읽었는지 (링크당 한 번)
+    private var relinked = false              // 새 연결 요청을 즉시 따른 뒤 정상 HELLO를 받기 전까지 true
     private var tx: CBCharacteristic?
     private var rx: CBCharacteristic?
     private var reassembler = Reassembler()
@@ -165,10 +166,18 @@ final class BLEClient: NSObject, ObservableObject {
 
     private func handle(_ data: Data) {
         switch (state, Inbound(data)) {
-        case (.handshaking, .hello(let app)):
+        case (.handshaking, .hello(let app, let relink)):
             timer?.invalidate()
+            if relink {
+                reusedLink = true  // 정리 중인 옛 링크를 다시 쓰지 않고 반드시 스캔한다
+                // 즉시 재연결은 한 번만. 요청이 반복되면 간격을 늘려 쉬지 않고 재연결하는 것을 막는다.
+                if relinked { return reconnectLater("새 연결 요청 반복") }
+                relinked = true
+                return close("서비스 위치 변경 확인 → 새로 연결", scanAfter: 0)
+            }
             retryDelay = 2
             reusedLink = false
+            relinked = false
             state = .connected
             note("연결됨 (Galaxy \(app))")
         case (.handshaking, _):

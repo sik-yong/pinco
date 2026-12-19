@@ -5,7 +5,9 @@ final class MessageTests: XCTestCase {
     func parse(_ s: String) -> Inbound? { Inbound(Data(s.utf8)) }
 
     func testValid() {
-        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1797559200000,"app":"0.1"}"#), .hello(app: "0.1"))
+        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1797559200000,"app":"0.1"}"#), .hello(app: "0.1", relink: false))
+        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","relink":true}"#), .hello(app: "x", relink: true))
+        XCTAssertNil(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","relink":1}"#))
         XCTAssertEqual(parse(#"{"v":1,"t":"DUMMY","ts":1797559200000,"seq":7,"body":"한🙂"}"#),
                        .dummy(seq: 7, ts: 1797559200000, body: "한🙂"))
     }

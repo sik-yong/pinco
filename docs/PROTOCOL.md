@@ -48,7 +48,7 @@ offset 8  ...  payload   메시지 UTF-8 바이트의 index번째 조각
 |---|---|---|---|
 | `DUMMY` | Galaxy→Mac | `seq`(int), `body`(string) | 더미 알림. `seq`는 앱 프로세스 시작 후 1부터 계속 증가한다. Mac은 수신 시각과 `ts` 차이(기기 간 시계 차 포함), seq 누락·중복을 기록한다. |
 | `SEND` | Mac→Galaxy | `n`(int, 1~200), `size`(int, body 바이트 목표, 0~3500), `text`(`"ascii"`\|`"ko"`\|`"emoji"`) | PoC 자동 시험용. Galaxy가 DUMMY를 n개 연속 전송한다. body는 완전한 코드포인트(ascii 1B, 한글 3B, emoji 4B)를 반복해 `size` 이하 최대 길이로 만든다. |
-| `HELLO` | Galaxy→Mac | `app`(string, 버전) | 구독 직후 1회. Mac은 이 메시지를 받아야 "연결됨"으로 표시한다. |
+| `HELLO` | Galaxy→Mac | `app`(string, 버전), `relink`(bool, 선택) | 구독 직후 1회. Mac은 이 메시지를 받아야 "연결됨"으로 표시한다. `relink`가 true면 Galaxy가 이 링크에서 서비스를 다시 등록한 것이므로, Mac은 연결을 끊고 바로 한 번 새로 맺는다. 다음 HELLO도 true면 재시도 간격을 늘린다(그 링크에서는 macOS가 다음 Service Changed를 버릴 수 있음). |
 
 예시:
 ```json

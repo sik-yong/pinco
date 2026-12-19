@@ -54,6 +54,7 @@ class PeripheralService : Service() {
     private var generation = 0
     private var tx: BluetoothGattCharacteristic? = null
     private var registered: BluetoothGattService? = null
+    private var refreshedLink: BluetoothDevice? = null   // 이 링크에서 서비스를 다시 등록한 Mac
     private val prefs by lazy { getSharedPreferences("ble", MODE_PRIVATE) }
     private var peer: BluetoothDevice? = null
     private var closingPeer = false
@@ -164,6 +165,7 @@ class PeripheralService : Service() {
         if (last.substringBefore(' ') != device.address || last == subscriptionKey(device, service)) return
         if (!gatt.removeService(service)) return PocStatus.note("서비스 다시 등록 실패")
         PocStatus.note("Mac이 기억한 서비스 위치가 달라 다시 등록")
+        refreshedLink = device
         addPincoService(gatt)
     }
 
@@ -268,6 +270,7 @@ class PeripheralService : Service() {
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) = dispatch {
             if (newState == BluetoothProfile.STATE_DISCONNECTED) {
                 linkMtus.remove(device)
+                if (refreshedLink == device) refreshedLink = null
                 if (peer == device) releaseSubscription()
             }
         }
@@ -321,7 +324,10 @@ class PeripheralService : Service() {
                 stopAdvertising()
                 PocStatus.update("Mac과 연결됨")
                 PocStatus.note("ATT MTU ${linkMtus[device] ?: 23}")
-                sendMessage(gatt, device, message("HELLO").put("app", APP_VERSION))
+                val hello = message("HELLO").put("app", APP_VERSION)
+                // 다시 등록한 링크에서는 macOS가 다음 Service Changed를 버릴 수 있어 새 연결을 요청한다.
+                if (refreshedLink == device) hello.put("relink", true)
+                sendMessage(gatt, device, hello)
             } else if (disable && peer == device) {
                 if (outgoing != null || batch != null) {
                     disconnect(gatt, device, "전송 중 구독 해제")
@@ -512,6 +518,7 @@ class PeripheralService : Service() {
         server = null
         tx = null
         registered = null
+        refreshedLink = null
         val device = peer
         resetConnection()
         linkMtus.clear()

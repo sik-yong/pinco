@@ -2,7 +2,8 @@ import Foundation
 
 /// Galaxy→Mac 메시지. 필수 필드가 하나라도 없거나 형식·범위가 틀리면 nil.
 public enum Inbound: Equatable {
-    case hello(app: String)
+    /// relink: Galaxy가 이 링크에서 서비스를 다시 등록했으니 연결을 한 번 새로 맺어 달라는 요청.
+    case hello(app: String, relink: Bool)
     case dummy(seq: Int64, ts: Int64, body: String)
 
     /// epoch ms 허용 범위(1970~9999년). 이 안에서는 시각끼리 빼도 overflow가 없다.
@@ -17,7 +18,9 @@ public enum Inbound: Equatable {
         switch obj["t"] as? String {
         case "HELLO":
             guard let app = obj["app"] as? String else { return nil }
-            self = .hello(app: app)
+            guard let relink = obj["relink"] else { self = .hello(app: app, relink: false); return }
+            guard CFGetTypeID(relink as CFTypeRef) == CFBooleanGetTypeID(), let relink = relink as? Bool else { return nil }
+            self = .hello(app: app, relink: relink)
         case "DUMMY":
             guard let seq = integer(obj["seq"]), seq >= 1, let body = obj["body"] as? String else { return nil }
             self = .dummy(seq: seq, ts: ts, body: body)

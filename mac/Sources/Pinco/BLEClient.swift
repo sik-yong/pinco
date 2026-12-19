@@ -28,6 +28,8 @@ final class BLEClient: NSObject, ObservableObject {
     private var closing: CBPeripheral?
     private var scanDelay: TimeInterval = 0   // 정리가 끝난 뒤 스캔까지 기다릴 시간
     private var reusedLink = false            // 유지된 연결을 쓴 뒤 HELLO 성공이나 스캔 발견 전까지 true
+    private var discovering: CBService?       // 특성 탐색을 요청한 서비스. 이 객체의 응답만 한 번 받는다
+    private var rediscovered = false          // 같은 링크에서 서비스를 다시 읽었는지 (링크당 한 번)
     private var tx: CBCharacteristic?
     private var rx: CBCharacteristic?
     private var reassembler = Reassembler()
@@ -101,6 +103,8 @@ final class BLEClient: NSObject, ObservableObject {
 
     private func resetLink() {
         timer?.invalidate()
+        discovering = nil
+        rediscovered = false
         tx = nil; rx = nil
         reassembler.reset()
         endBatch()
@@ -248,6 +252,15 @@ extension BLEClient: CBPeripheralDelegate {
     /// Pinco GATT 서비스 변경. Galaxy 앱이 재시작돼도 무선 링크가 남으면 끊김 콜백이 오지 않으므로 여기서 다시 연결한다.
     func peripheral(_ p: CBPeripheral, didModifyServices invalidated: [CBService]) {
         guard p === target, invalidated.contains(where: { $0.uuid == Self.service }) else { return }
+        if state == .handshaking, !rediscovered, discovering != nil || tx != nil {
+            // 옛 handle로 진행하던 중이다. 끊지 않고 같은 연결에서 새 handle을 읽는다. 30초 기한은 그대로 둔다.
+            // 서비스 탐색이 이미 진행 중이면 응답을 구분할 수 없으므로 겹치지 않게 아래에서 다시 연결한다.
+            rediscovered = true
+            discovering = nil
+            tx = nil; rx = nil
+            reassembler.reset()
+            return p.discoverServices([Self.service])
+        }
         reconnectLater("Pinco 서비스 변경됨")
     }
 
@@ -255,11 +268,13 @@ extension BLEClient: CBPeripheralDelegate {
         guard p === target, state == .handshaking else { return }
         guard error == nil, let s = p.services?.first(where: { $0.uuid == Self.service })
         else { return reconnectLater("Pinco 서비스 없음") }
+        discovering = s
         p.discoverCharacteristics([Self.txUUID, Self.rxUUID], for: s)
     }
 
     func peripheral(_ p: CBPeripheral, didDiscoverCharacteristicsFor s: CBService, error: Error?) {
-        guard p === target, state == .handshaking else { return }
+        guard p === target, state == .handshaking, s === discovering else { return }
+        discovering = nil
         tx = s.characteristics?.first { $0.uuid == Self.txUUID }
         rx = s.characteristics?.first { $0.uuid == Self.rxUUID }
         guard error == nil, let tx, rx != nil else { return reconnectLater("Pinco 특성 없음") }

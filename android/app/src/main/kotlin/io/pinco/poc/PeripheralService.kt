@@ -53,6 +53,8 @@ class PeripheralService : Service() {
     private var server: BluetoothGattServer? = null
     private var generation = 0
     private var tx: BluetoothGattCharacteristic? = null
+    private var registered: BluetoothGattService? = null
+    private val prefs by lazy { getSharedPreferences("ble", MODE_PRIVATE) }
     private var peer: BluetoothDevice? = null
     private var closingPeer = false
     private val linkMtus = mutableMapOf<BluetoothDevice, Int>()
@@ -127,7 +129,11 @@ class PeripheralService : Service() {
         val gatt = manager.openGattServer(this, callback(++generation))
             ?: return fail("Mac 연결 준비에 실패했습니다.", "GATT 서버 열기 실패")
         server = gatt
+        addPincoService(gatt)
+    }
 
+    private fun addPincoService(gatt: BluetoothGattServer) {
+        registered = null
         val service = BluetoothGattService(SERVICE_UUID, BluetoothGattService.SERVICE_TYPE_PRIMARY)
         val update = BluetoothGattCharacteristic(TX_UUID, BluetoothGattCharacteristic.PROPERTY_INDICATE, 0)
         val cccd = BluetoothGattDescriptor(
@@ -145,6 +151,24 @@ class PeripheralService : Service() {
             !service.addCharacteristic(write) || !gatt.addService(service)
         ) fail("Mac 연결 준비에 실패했습니다.", "GATT 서비스 등록 실패")
     }
+
+    /**
+     * Bluetooth를 껐다 켜면 다른 앱과의 등록 순서에 따라 Pinco handle이 바뀌는데, macOS는 페어링한 기기의
+     * 옛 handle을 계속 써서 구독이 앱에 오지 않는다. 마지막 구독 때와 handle이 다르면 서비스를 다시 등록해
+     * 연결된 Mac에 Service Changed가 가게 한다. 링크는 끊지 않으며, 구독에 성공하면 더는 실행되지 않는다.
+     */
+    private fun refreshStaleMac(gatt: BluetoothGattServer, device: BluetoothDevice) {
+        val service = registered ?: return
+        if (peer != null || device.bondState != BluetoothDevice.BOND_BONDED) return
+        val last = prefs.getString(LAST_MAC, null) ?: return
+        if (last.substringBefore(' ') != device.address || last == subscriptionKey(device, service)) return
+        if (!gatt.removeService(service)) return PocStatus.note("서비스 다시 등록 실패")
+        PocStatus.note("Mac이 기억한 서비스 위치가 달라 다시 등록")
+        addPincoService(gatt)
+    }
+
+    private fun subscriptionKey(device: BluetoothDevice, service: BluetoothGattService) =
+        "${device.address} ${service.instanceId}"
 
     private fun startAdvertising() {
         val radio = advertiser ?: return
@@ -235,8 +259,10 @@ class PeripheralService : Service() {
         }
 
         override fun onServiceAdded(status: Int, service: BluetoothGattService) = dispatch {
-            if (status == BluetoothGatt.GATT_SUCCESS && service.uuid == SERVICE_UUID) startAdvertising()
-            else fail("Mac 연결 준비에 실패했습니다.", "GATT 서비스 등록 실패 ($status)")
+            if (status == BluetoothGatt.GATT_SUCCESS && service.uuid == SERVICE_UUID) {
+                registered = service
+                startAdvertising()
+            } else fail("Mac 연결 준비에 실패했습니다.", "GATT 서비스 등록 실패 ($status)")
         }
 
         override fun onConnectionStateChange(device: BluetoothDevice, status: Int, newState: Int) = dispatch {
@@ -246,9 +272,11 @@ class PeripheralService : Service() {
             }
         }
 
-        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) = dispatch {
-            linkMtus[device] = mtu
+        override fun onMtuChanged(device: BluetoothDevice, mtu: Int) = dispatch { gatt ->
+            val firstOnLink = linkMtus.put(device, mtu) == null
             if (peer == device && !closingPeer) PocStatus.note("ATT MTU $mtu")
+            // Mac은 연결마다 암호화 뒤 MTU를 교환한다. Service Changed를 보낼 수 있는 첫 시점이다.
+            if (firstOnLink) refreshStaleMac(gatt, device)
         }
 
         override fun onDescriptorReadRequest(
@@ -271,7 +299,9 @@ class PeripheralService : Service() {
         ) = dispatch { gatt ->
             val enable = value.contentEquals(BluetoothGattDescriptor.ENABLE_INDICATION_VALUE)
             val disable = value.contentEquals(BluetoothGattDescriptor.DISABLE_NOTIFICATION_VALUE)
-            val valid = (peer == null || peer == device) && !closingPeer && isCccd(descriptor) &&
+            // 다시 등록하기 전 서비스로 온 요청이 대기열에 남아 있을 수 있으므로 현재 등록된 CCCD만 받는다.
+            val current = registered != null && descriptor.characteristic === tx
+            val valid = (peer == null || peer == device) && !closingPeer && current && isCccd(descriptor) &&
                 !preparedWrite && offset == 0 && (enable || disable)
             if (!responseNeeded) return@dispatch
             if (valid && enable && peer == device && (outgoing != null || batch != null)) {
@@ -286,6 +316,7 @@ class PeripheralService : Service() {
             if (!valid || !acknowledged) return@dispatch
             if (enable) {
                 peer = device
+                registered?.let { prefs.edit().putString(LAST_MAC, subscriptionKey(device, it)).apply() }
                 clearAssembly()
                 stopAdvertising()
                 PocStatus.update("Mac과 연결됨")
@@ -480,6 +511,7 @@ class PeripheralService : Service() {
         val active = server
         server = null
         tx = null
+        registered = null
         val device = peer
         resetConnection()
         linkMtus.clear()
@@ -519,6 +551,7 @@ class PeripheralService : Service() {
 
     private companion object {
         const val BOOST_MS = 30_000
+        const val LAST_MAC = "last_mac"
         var nextId = 0
         var sequence = 0L
     }

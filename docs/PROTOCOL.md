@@ -17,6 +17,7 @@
 | RX (Mac→Galaxy) | `9A21F2BB-EA39-45A9-BBAE-5DE3BF9E73BA` | Write (with response) | `PERMISSION_WRITE_ENCRYPTED_MITM` |
 
 - 암호화 없이 구독/쓰기가 시도되면 거절되고 페어링이 시작되는지가 PoC 검증 항목이다. 동작하지 않으면 권한을 `*_ENCRYPTED`로 낮춘 결과도 기록한다.
+- macOS는 페어링한 기기의 옛 handle을 계속 쓸 수 있다. Galaxy는 마지막 구독 때의 Mac과 서비스 handle을 저장해 두고, 같은 Mac이 연결됐는데 handle이 다르면 구독 전 첫 MTU 교환 시점에 연결당 한 번만 서비스를 다시 등록해 Service Changed를 보낸다.
 - Galaxy는 `onNotificationSent` 콜백을 받은 뒤에만 다음 조각을 보낸다(연결당 동시 1개).
 
 ## 프레임 (모든 TX/RX 값 공통)

@@ -139,13 +139,11 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
         refresh()
     }
 
-    /// 메뉴에서는 id 없이 목록만 연다.
+    /// 메뉴·앱 다시 열기에서는 id 없이 목록만 연다. 비어 있어도 연다.
     func show(_ id: String? = nil) {
         refresh()
         if let id {
             if items.contains(where: { $0.id == id }) { read(id) } else { selection = nil; gone = true }
-        } else if items.isEmpty {
-            return  // 메뉴를 누르는 사이 모두 만료됐다
         }
         let w = window ?? makeWindow()
         NSApp.activate()
@@ -204,6 +202,15 @@ struct MessagesView: View {
     @ObservedObject var notifier: Notifier
 
     var body: some View {
+        if #available(macOS 15, *) {
+            // 바탕화면이 살짝 비치는 시스템 재질. 글자 대비는 시스템이 맞춘다.
+            split.containerBackground(.regularMaterial, for: .window)
+        } else {
+            split
+        }
+    }
+
+    private var split: some View {
         NavigationSplitView {
             // 화살표 키는 강조만 옮기고, 클릭·Return·더블클릭에서 연다.
             List(notifier.items, selection: $notifier.highlight) { item in
@@ -212,53 +219,82 @@ struct MessagesView: View {
             .contextMenu(forSelectionType: String.self, menu: { _ in }) { ids in
                 if let id = ids.first { notifier.read(id) }
             }
-            .navigationSplitViewColumnWidth(min: 160, ideal: 200, max: 280)
+            .navigationSplitViewColumnWidth(min: 200, ideal: 230, max: 300)
         } detail: {
             detail.navigationTitle("받은 메시지")
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .toolbar {
+                    // 시스템 도구 막대 버튼은 macOS가 Liquid Glass로 그린다. 내용 영역에는 유리를 쓰지 않는다.
+                    ToolbarItem(placement: .primaryAction) {
+                        Button { notifier.clear() } label: { Label("모두 지우기", systemImage: "trash") }
+                            .help("받은 메시지를 지금 모두 지웁니다")
+                            .disabled(notifier.items.isEmpty)
+                    }
+                }
         }
     }
 
     private func row(_ item: Inbox.Item) -> some View {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text(item.title.isEmpty ? item.app : item.title).font(.headline)
-                    Text(line(item.title.isEmpty ? "" : item.app, item.received.formatted(date: .omitted, time: .shortened)))
-                        .font(.subheadline).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 1) {
+                HStack(spacing: 6) {
+                    Text(name(item)).font(.headline).lineLimit(1)
+                    Spacer(minLength: 4)
+                    Text(item.received.formatted(date: .omitted, time: .shortened))
+                        .font(.caption).foregroundStyle(.secondary).monospacedDigit()
                 }
-                .lineLimit(1)
-                .padding(.vertical, 2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())  // 글자가 없는 곳을 눌러도 연다
-                .accessibilityElement(children: .combine)
-                .accessibilityAction { notifier.read(item.id) }
+                HStack(spacing: 6) {
+                    Text(item.title.isEmpty ? " " : item.app).font(.subheadline).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 4)
+                    // Mail처럼 열지 않은 메시지를 점으로 표시한다. 색만으로 전달하지 않도록 읽기 레이블도 단다.
+                    if !item.opened { Circle().fill(.tint).frame(width: 8, height: 8) }
+                }
+        }
+        .padding(.vertical, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .contentShape(Rectangle())  // 글자가 없는 곳을 눌러도 연다
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(item.opened ? "" : "안 읽음, ")\(name(item)), \(item.title.isEmpty ? "" : item.app + ", ")\(item.received.formatted(date: .omitted, time: .shortened))")
+        .accessibilityAction { notifier.read(item.id) }
     }
 
     @ViewBuilder private var detail: some View {
         if notifier.highlight == notifier.selection, let item = notifier.items.first(where: { $0.id == notifier.selection }) {
             ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.title.isEmpty ? item.app : item.title).font(.headline).textSelection(.enabled)
-                        // 남은 시간을 매초 다시 그리지 않도록 시각으로 적는다.
-                        Text(line(item.title.isEmpty ? "" : item.app,
-                                  "\(notifier.deletes(item).formatted(date: .omitted, time: .shortened))에 자동으로 지워짐"))
-                            .font(.subheadline).foregroundStyle(.secondary)
-                    }
-                    Text(item.body).font(.body).textSelection(.enabled)
+                VStack(alignment: .leading, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(name(item)).font(.title3.bold()).textSelection(.enabled)
+                            Text(item.title.isEmpty ? item.received.formatted(date: .omitted, time: .shortened)
+                                                    : "\(item.app) · \(item.received.formatted(date: .omitted, time: .shortened))")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                        }
+                    // 남은 시간을 매초 다시 그리지 않도록 시각으로 적는다.
+                    Label("\(notifier.deletes(item).formatted(date: .omitted, time: .shortened))에 자동으로 지워짐", systemImage: "timer")
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.horizontal, 8).padding(.vertical, 3)
+                        .background(.quaternary, in: Capsule())
+                    Divider()
+                    Text(item.body).font(.body).lineSpacing(3).textSelection(.enabled)
+                        .frame(maxWidth: 560, alignment: .leading)  // 긴 줄은 읽기 어려우므로 폭을 제한한다
                 }
-                .frame(maxWidth: .infinity, alignment: .leading).padding(20)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(24)
             }
             .id(item.id)  // 다른 메시지를 고르면 맨 위부터 보여 준다
         } else if notifier.highlight != nil, notifier.highlight != notifier.selection {
-            ContentUnavailableView("Return 키를 누르면 열립니다", systemImage: "message",
+            ContentUnavailableView("Return 키를 누르면 열립니다", systemImage: "envelope",
                                    description: Text("연 메시지는 5분 뒤 지워집니다."))
         } else if notifier.gone {
             ContentUnavailableView("지워진 메시지", systemImage: "clock.badge.xmark",
                                    description: Text("휴대폰에서 확인하세요."))
         } else {
-            ContentUnavailableView("메시지를 선택하세요", systemImage: "message",
-                                   description: Text("연 메시지는 5분 뒤 지워집니다."))
+            if notifier.items.isEmpty {
+                ContentUnavailableView("받은 메시지가 없습니다", systemImage: "tray",
+                                       description: Text("선택한 앱의 새 알림이 오면 여기에 1시간 동안 보관됩니다."))
+            } else {
+                ContentUnavailableView("메시지를 선택하세요", systemImage: "envelope",
+                                       description: Text("연 메시지는 5분 뒤 지워집니다."))
+            }
         }
     }
 
-    private func line(_ app: String, _ rest: String) -> String { app.isEmpty ? rest : "\(app) · \(rest)" }
+    private func name(_ item: Inbox.Item) -> String { item.title.isEmpty ? item.app : item.title }
 }

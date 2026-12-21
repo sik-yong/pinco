@@ -33,6 +33,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ n: Notification) { notifier.clear() }
 
+    /// 이미 실행 중일 때 Finder나 Spotlight에서 Pinco를 다시 열면 받은 메시지 창을 띄운다.
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        notifier.show()
+        return false
+    }
+
     // MARK: 등록 창
     // HIG alerts.md › Content, Buttons: 제목에 상황을 적고, 동작 이름을 버튼에 쓰고, Esc로 취소한다.
     // 떠 있는 동안에도 BLE 콜백을 받고 끊기면 닫아야 하므로 modal로 띄우지 않는다.
@@ -110,14 +116,56 @@ struct PincoMenu: View {
     @AppStorage("testText") private var text = "ko"
 
     var body: some View {
-        Text(ble.state.rawValue)
+        // HIG menus.md › Icons: 같은 묶음 안에서는 모두 아이콘을 두거나 모두 빼고, 자주 쓰는 동작에만 둔다.
+        Label(ble.state.rawValue, systemImage: stateSymbol)
         if ble.missed > 0 { Text("받지 못한 알림 \(ble.missed)개 · 휴대폰에서 확인") }
+        Divider()
+        let count = notifier.items.count, unread = notifier.items.filter { !$0.opened }.count
+        Button { notifier.show() } label: {
+            Label(count == 0 ? "받은 메시지 보기" : unread > 0 ? "받은 메시지 \(count)개 · 안 읽음 \(unread)" : "받은 메시지 \(count)개",
+                  systemImage: "tray.full")
+        }
+        // 원본은 휴대폰에 남으므로 확인을 묻지 않는다.
+        Button { notifier.clear() } label: { Label("지금 모두 지우기", systemImage: "trash") }.disabled(count == 0)
+        Divider()
+        Toggle("Mac에서 알림 받기", isOn: $notifier.enabled)
+        Divider()
+        registration
+        Divider()
+        // 시험용 기능은 평소 메뉴에서 숨겨 둔다.
+        Menu("개발") { developer }
+        Button("Pinco 종료") { NSApp.terminate(nil) }.keyboardShortcut("q")
+    }
+
+    private var stateSymbol: String {
+        switch ble.state {
+        case .connected: "checkmark.circle.fill"
+        case .off, .unauthorized, .refused, .ownedElsewhere: "exclamationmark.triangle.fill"
+        case .unregistered: "plus.circle"
+        default: "arrow.triangle.2.circlepath"
+        }
+    }
+
+    @ViewBuilder private var registration: some View {
+        if ble.refused {
+            Button("다시 연결") { ble.retry() }
+            Button("Galaxy 다시 등록…") { confirmUnregister(thenRegister: true) }
+        } else if ble.registered != nil {
+            Button("Galaxy 등록 해제…") { confirmUnregister(thenRegister: false) }
+        } else if ble.registering {
+            Button("Galaxy 등록 취소") { ble.cancelRegistration() }
+        } else {
+            Button("Galaxy 등록…") { ble.register() }.disabled(ble.state == .off || ble.state == .unauthorized)
+        }
+    }
+
+    @ViewBuilder private var developer: some View {
         if let b = ble.batch {
             Text(b.finished ? "수신 \(b.received)/\(b.expected) · 누락 \(b.missing) · 중복 \(b.duplicates)"
                             : "수신 중 \(b.received)/\(b.expected) · 대기 \(b.missing)")
             Text("지연 중앙값 \(ms(b.percentile(50))) · 95% \(ms(b.percentile(95)))")
+            Divider()
         }
-        Divider()
         Menu("PoC 시험") {
             let busy = ble.state != .connected || (ble.batch.map { !$0.finished } ?? false)
             Button("메시지 1개 받기") { ble.requestDummies(n: 1, size: 40, text: text) }.disabled(busy)
@@ -132,23 +180,6 @@ struct PincoMenu: View {
             if ble.log.isEmpty { Text("기록 없음") }
             ForEach(Array(ble.log.enumerated()), id: \.offset) { Text($0.element) }
         }
-        Toggle("Mac에서 알림 받기", isOn: $notifier.enabled)
-        Button("받은 메시지 보기") { notifier.show() }.disabled(notifier.items.isEmpty)
-        // 원본은 휴대폰에 남으므로 확인을 묻지 않는다.
-        Button("지금 모두 지우기") { notifier.clear() }.disabled(notifier.items.isEmpty)
-        Divider()
-        if ble.refused {
-            Button("다시 연결") { ble.retry() }
-            Button("Galaxy 다시 등록…") { confirmUnregister(thenRegister: true) }
-        } else if ble.registered != nil {
-            Button("Galaxy 등록 해제…") { confirmUnregister(thenRegister: false) }
-        } else if ble.registering {
-            Button("Galaxy 등록 취소") { ble.cancelRegistration() }
-        } else {
-            Button("Galaxy 등록…") { ble.register() }.disabled(ble.state == .off || ble.state == .unauthorized)
-        }
-        Divider()
-        Button("Pinco 종료") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 
     private func confirmUnregister(thenRegister: Bool) {

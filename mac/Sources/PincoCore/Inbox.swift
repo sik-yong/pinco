@@ -10,7 +10,7 @@ public struct Inbox {
         public let id: String, app: String, title: String, body: String
         public let received = Date()  // 표시용. 만료 계산에는 쓰지 않는다
         public fileprivate(set) var expires: Instant
-        fileprivate var opened = false
+        public fileprivate(set) var opened = false
     }
 
     public static let limit = 20

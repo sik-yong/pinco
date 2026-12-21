@@ -1,0 +1,12 @@
+<resources>
+    <!-- One UI 설정 화면처럼 옅은 바탕 위에 흰 카드. 기기의 배경화면 색(동적 색)을 따른다. -->
+    <color name="pinco_bg">@android:color/system_neutral1_50</color>
+    <color name="pinco_card">@android:color/system_neutral1_10</color>
+    <color name="pinco_text">@android:color/system_neutral1_900</color>
+    <color name="pinco_secondary">@android:color/system_neutral2_700</color>
+    <color name="pinco_accent">@android:color/system_accent1_600</color>
+    <color name="pinco_accent_soft">@android:color/system_accent1_100</color>
+    <color name="pinco_error">#B3261E</color>
+    <color name="pinco_error_soft">#F9DEDC</color>
+    <color name="pinco_divider">@android:color/system_neutral1_100</color>
+</resources>

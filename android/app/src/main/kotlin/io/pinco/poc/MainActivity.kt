@@ -7,11 +7,15 @@ import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
+import android.graphics.drawable.GradientDrawable
+import android.text.TextUtils
+import android.view.Gravity
 import android.os.Bundle
 import android.provider.Settings
 import android.service.notification.NotificationListenerService
 import android.util.Log
 import android.view.View
+import android.view.ViewGroup
 import android.view.WindowInsets
 import android.widget.Button
 import android.widget.LinearLayout
@@ -47,19 +51,20 @@ internal object PocStatus {
 
 class MainActivity : Activity() {
     private lateinit var action: Button
-    private lateinit var macHeading: TextView
-    private lateinit var mac: TextView
-    private lateinit var unregister: Button
-    private lateinit var apps: TextView
-    private lateinit var access: Button
+    private lateinit var badge: TextView
+    private lateinit var status: TextView
+    private lateinit var macName: TextView
+    private lateinit var appsValue: TextView
+    private lateinit var accessRow: View
+    private lateinit var macCard: View
+    private lateinit var macValue: TextView
     private var dialog: AlertDialog? = null
     private var dialogCode: String? = null
     private val prefs by lazy { getSharedPreferences("ble", MODE_PRIVATE) }
     private val registered get() = prefs.contains(PeripheralService.OWNER)
-    private lateinit var status: TextView
-    private lateinit var log: TextView
     private val renderStatus: () -> Unit = ::render
 
+    /// One UI 설정 화면처럼 큰 제목 아래 둥근 카드를 쌓는다. 색은 res/values*/colors.xml의 동적 색을 쓴다.
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         val screen = ScrollView(this).apply {
@@ -71,69 +76,133 @@ class MainActivity : Activity() {
         }
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(24), dp(24), dp(24), dp(24))
+            setPadding(dp(16), dp(40), dp(16), dp(32))
         }
-        status = bodyText().apply {
-            textSize = 20f
-            setTypeface(typeface, Typeface.BOLD)
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
+        layout.addRow(text("Pinco", 32f, bold = true).apply { isAccessibilityHeading = true; setPadding(dp(12), 0, 0, 0) })
+
+        // 연결 상태 카드: 이 화면에서 가장 중요한 정보와 주 동작 하나만 둔다.
+        badge = text("", 22f, bold = true).apply {
+            gravity = Gravity.CENTER
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        action = button(style = android.R.style.Widget_Material_Button_Colored) {
-            if (PocStatus.running) stopService(service()) else startSharing()
+        status = text("", 20f, bold = true).apply { accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE }
+        macName = text("", 15f, color = R.color.pinco_secondary)
+        action = Button(this, null, 0, android.R.style.Widget_Material_Button_Colored).apply {
+            isAllCaps = false
+            textSize = 16f
+            minHeight = dp(52)
+            stateListAnimator = null
+            background = rounded(color(R.color.pinco_accent), 26f)
+            setTextColor(color(R.color.pinco_card))
+            setOnClickListener { if (PocStatus.running) stopService(service()) else startSharing() }
         }
-        apps = bodyText()
-        access = button {
+        val head = LinearLayout(this).apply {
+            gravity = Gravity.CENTER_VERTICAL
+            addView(badge, LinearLayout.LayoutParams(dp(48), dp(48)))
+            addView(LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(16), 0, 0, 0)
+                addView(status); addView(macName)
+            })
+        }
+        layout.addRow(card(head, action, gap = 20), top = 20)
+
+        // 알림 카드
+        appsValue = text("", 15f, color = R.color.pinco_secondary)
+        val appsRow = row("알림을 보낼 앱", appsValue) { startActivity(Intent(this, AppsActivity::class.java)) }
+        accessRow = row("알림 접근 허용", text("꺼짐", 15f, color = R.color.pinco_error)) {
             startActivity(
                 Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
                     Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
                     NotificationRelay.component(this).flattenToString(),
                 ),
             )
-        }.apply { text = "알림 접근 설정 열기" }
-        macHeading = heading("등록된 Mac", 16f)
-        mac = bodyText()
-        // 주로 쓰는 동작이 아니므로 테두리 없는 버튼으로 구분한다.
-        unregister = button(android.R.style.Widget_Material_Button_Borderless) { confirmUnregister() }.apply { text = "등록 해제…" }
-        log = bodyText()
+        }
+        layout.addRow(section("알림"), top = 28)
+        layout.addRow(card(appsRow, accessRow), top = 8)
 
-        layout.addRow(heading("Pinco", 24f))
-        layout.addRow(bodyText("선택한 앱의 새 알림을 등록한 Mac으로 보냅니다. 지금은 시험 단계라 앱 이름만 보내고 내용은 보내지 않습니다."), top = 8)
-        layout.addRow(heading("Mac 연결", 16f), top = 24)
-        layout.addRow(status, top = 4)
-        layout.addRow(action, top = 12)
-        layout.addRow(heading("알림을 보낼 앱", 16f), top = 24)
-        layout.addRow(apps, top = 4)
-        layout.addRow(access, top = 12)
-        layout.addRow(button { startActivity(Intent(this, AppsActivity::class.java)) }.apply { text = "앱 선택" }, top = 12)
-        layout.addRow(macHeading, top = 24)
-        layout.addRow(mac, top = 4)
-        layout.addRow(unregister, top = 12)
-        layout.addRow(heading("최근 기록", 16f), top = 24)
-        layout.addRow(log, top = 8)
+        // 등록한 Mac 카드
+        macValue = text("", 15f, color = R.color.pinco_secondary)
+        val unregister = row("등록 해제", null, titleColor = R.color.pinco_error, chevron = false) { confirmUnregister() }
+        macCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(section("Mac"))
+            addView(card(row("등록된 Mac", macValue, chevron = false), unregister), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        }
+        layout.addRow(macCard, top = 28)
+
+        layout.addRow(card(row("최근 기록", null) { showLog() }), top = 28)
+        layout.addRow(text("시험 단계라 앱 이름만 보내고 알림 내용은 보내지 않습니다.", 13f, color = R.color.pinco_secondary)
+            .apply { setPadding(dp(12), 0, dp(12), 0) }, top = 16)
         screen.addView(layout)
         setContentView(screen)
     }
 
-    private fun button(style: Int = android.R.style.Widget_Material_Button, onClick: () -> Unit) = Button(this, null, 0, style).apply {
-        isAllCaps = false
-        minHeight = dp(48)
-        minWidth = dp(48)
-        setOnClickListener { onClick() }
+    private fun color(id: Int) = getColor(id)
+
+    private fun rounded(fill: Int, radiusDp: Float) = GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = radiusDp * resources.displayMetrics.density
+    }
+
+    private fun text(label: String, size: Float, bold: Boolean = false, color: Int = R.color.pinco_text) = TextView(this).apply {
+        text = label
+        textSize = size
+        setTextColor(color(color))
+        if (bold) typeface = Typeface.create(Typeface.DEFAULT, Typeface.BOLD)
+    }
+
+    private fun section(label: String) = text(label, 14f, bold = true, color = R.color.pinco_secondary).apply {
+        isAccessibilityHeading = true
+        setPadding(dp(12), 0, 0, 0)
+    }
+
+    /** 둥근 카드. 줄 사이에는 얇은 구분선을 둔다. */
+    private fun card(vararg views: View, gap: Int = 0) = LinearLayout(this).apply {
+        orientation = LinearLayout.VERTICAL
+        background = rounded(color(R.color.pinco_card), 24f)
+        clipToOutline = true
+        val padded = gap > 0
+        if (padded) setPadding(dp(20), dp(20), dp(20), dp(20))
+        views.forEachIndexed { i, view ->
+            if (i > 0 && !padded) addView(View(context).apply { setBackgroundColor(color(R.color.pinco_divider)) },
+                LinearLayout.LayoutParams(-1, dp(1)).apply { marginStart = dp(20); marginEnd = dp(20) })
+            addView(view, LinearLayout.LayoutParams(-1, -2).apply { if (i > 0) topMargin = dp(gap) })
+        }
+    }
+
+    /** 설정 화면의 한 줄: 제목, 오른쪽 값, 누를 수 있으면 ›. */
+    private fun row(title: String, value: TextView?, titleColor: Int = R.color.pinco_text, chevron: Boolean = true,
+                    onClick: (() -> Unit)? = null) = LinearLayout(this).apply {
+        gravity = Gravity.CENTER_VERTICAL
+        minimumHeight = dp(56)
+        setPadding(dp(20), dp(12), dp(20), dp(12))
+        addView(text(title, 17f, color = titleColor), LinearLayout.LayoutParams(0, -2, 1f))
+        // 값이 길거나 글씨가 커도 제목이 남도록 값은 줄의 절반까지만 쓴다.
+        value?.let { addView(it.apply { gravity = Gravity.END; maxLines = 1; ellipsize = TextUtils.TruncateAt.END },
+            LinearLayout.LayoutParams(0, -2, 1f).apply { marginStart = dp(12) }) }
+        if (onClick != null) {
+            if (chevron)
+                addView(text("›", 20f, bold = true, color = R.color.pinco_secondary).apply {
+                    importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+                    setPadding(dp(8), 0, 0, dp(2))
+                })
+            isClickable = true
+            isFocusable = true
+            foreground = getDrawable(android.R.drawable.list_selector_background)
+            setOnClickListener { onClick() }
+        }
+    }
+
+    private fun showLog() {
+        AlertDialog.Builder(this)
+            .setTitle("최근 기록")
+            .setMessage(if (PocStatus.recent.isEmpty()) "아직 기록이 없습니다." else PocStatus.recent.joinToString("\n"))
+            .setPositiveButton("닫기", null)
+            .show()
     }
 
     private fun service(action: String? = null) = Intent(this, PeripheralService::class.java).setAction(action)
-
-    private fun bodyText(label: String = "") = TextView(this).apply {
-        setTextAppearance(android.R.style.TextAppearance_Material_Body1)
-        text = label
-        textSize = 16f
-    }
-
-    private fun heading(label: String, size: Float) = bodyText(label).apply {
-        textSize = size
-        setTypeface(typeface, Typeface.BOLD)
-        isAccessibilityHeading = true
-    }
 
     private fun LinearLayout.addRow(view: View, top: Int = 0) {
         addView(view, LinearLayout.LayoutParams(
@@ -158,26 +227,38 @@ class MainActivity : Activity() {
     }
 
     private fun render() {
-        if (status.text.toString() != PocStatus.state) status.text = PocStatus.state
+        // 처음 꺼진 상태에만 안내를 바꾸고, 오류·복구 안내는 그대로 보여 준다.
+        val state = if (!PocStatus.running && !registered && PocStatus.state == "꺼짐") "Mac 등록 필요" else PocStatus.state
+        val shown = if (state == "꺼짐") "연결 꺼짐" else state
+        if (status.text.toString() != shown) status.text = shown
+        // 상태는 글자로 말하고, 색과 기호는 보조로만 쓴다.
+        val problem = listOf("주세요", "실패", "없습니다", "필요", "못했").any { it in state }
+        val (symbol, fg, bg) = when {
+            state == "Mac과 연결됨" -> Triple("✓", R.color.pinco_accent, R.color.pinco_accent_soft)
+            problem -> Triple("!", R.color.pinco_error, R.color.pinco_error_soft)
+            else -> Triple("…", R.color.pinco_secondary, R.color.pinco_bg)
+        }
+        badge.text = symbol
+        badge.setTextColor(color(fg))
+        badge.background = rounded(color(bg), 24f)
+        val name = prefs.getString(PeripheralService.OWNER_NAME, null)
+        macName.text = name ?: "휴대폰과 Mac에서 함께 등록합니다"
         val label = when {
             !registered -> if (PocStatus.running) "등록 취소" else "Mac 등록"
             PocStatus.running -> "연결 끄기"
             else -> "연결 켜기"
         }
         if (action.text.toString() != label) action.text = label
-        mac.text = prefs.getString(PeripheralService.OWNER_NAME, null) ?: ""
-        for (view in listOf(macHeading, mac, unregister)) view.visibility = if (registered) View.VISIBLE else View.GONE
+        macValue.text = name ?: ""
+        macCard.visibility = if (registered) View.VISIBLE else View.GONE
         renderCode()
-        val count = NotificationRelay.chosen(this).size
+        val chosen = NotificationRelay.chosen(this)
         val granted = getSystemService(NotificationManager::class.java)
             .isNotificationListenerAccessGranted(NotificationRelay.component(this))
-        apps.text = when {
-            count == 0 -> "선택한 앱이 없습니다. Mac에서 알림을 볼 앱을 고르세요."
-            granted -> "앱 ${count}개를 선택했습니다."
-            else -> "앱 ${count}개를 선택했습니다. 알림을 읽으려면 설정에서 Pinco의 알림 접근을 켜세요."
-        }
-        access.visibility = if (count > 0 && !granted) View.VISIBLE else View.GONE
-        log.text = if (PocStatus.recent.isEmpty()) "아직 기록이 없습니다." else PocStatus.recent.joinToString("\n")
+        appsValue.text = if (chosen.isEmpty()) "선택 안 함" else "${chosen.size}개"
+        val needsAccess = if (chosen.isNotEmpty() && !granted) View.VISIBLE else View.GONE
+        accessRow.visibility = needsAccess
+        (accessRow.parent as ViewGroup).run { getChildAt(indexOfChild(accessRow) - 1).visibility = needsAccess }  // 구분선
     }
 
     private fun renderCode() {
@@ -198,10 +279,9 @@ class MainActivity : Activity() {
             .show()
     }
 
-    private fun digits(code: String) = bodyText(
-        code.chunked(5).chunked(3).joinToString("\n") { it.joinToString("  ") },
+    private fun digits(code: String) = text(
+        code.chunked(5).chunked(3).joinToString("\n") { it.joinToString("  ") }, 20f,
     ).apply {
-        textSize = 20f
         typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
         setPadding(dp(24), dp(16), dp(24), 0)
         contentDescription = code.chunked(5).joinToString(", ") { it.toList().joinToString(" ") }

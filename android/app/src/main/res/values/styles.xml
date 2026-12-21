@@ -3,5 +3,10 @@
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
         <item name="android:colorAccent">@android:color/system_accent1_600</item>
+        <item name="android:windowBackground">@color/pinco_bg</item>
+        <item name="android:statusBarColor">@color/pinco_bg</item>
+        <item name="android:navigationBarColor">@color/pinco_bg</item>
+        <item name="android:textColorPrimary">@color/pinco_text</item>
+        <item name="android:textColorSecondary">@color/pinco_secondary</item>
     </style>
 </resources>

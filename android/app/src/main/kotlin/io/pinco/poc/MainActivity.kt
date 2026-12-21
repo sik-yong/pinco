@@ -57,6 +57,7 @@ class MainActivity : Activity() {
     private lateinit var appsValue: TextView
     private lateinit var accessRow: View
     private lateinit var macCard: View
+    private lateinit var alertsCard: View
     private lateinit var macValue: TextView
     private var dialog: AlertDialog? = null
     private var dialogCode: String? = null
@@ -118,8 +119,12 @@ class MainActivity : Activity() {
                 ),
             )
         }
-        layout.addRow(section("알림"), top = 28)
-        layout.addRow(card(appsRow, accessRow), top = 8)
+        alertsCard = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(section("알림"))
+            addView(card(appsRow, accessRow), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+        }
+        layout.addRow(alertsCard, top = 28)
 
         // 등록한 Mac 카드
         macValue = text("", 15f, color = R.color.pinco_secondary)
@@ -251,6 +256,8 @@ class MainActivity : Activity() {
         if (action.text.toString() != label) action.text = label
         macValue.text = name ?: ""
         macCard.visibility = if (registered) View.VISIBLE else View.GONE
+        // 알림 앱 고르기는 Mac과 연결된 뒤에만 보여 준다.
+        alertsCard.visibility = if (state == "Mac과 연결됨") View.VISIBLE else View.GONE
         renderCode()
         val chosen = NotificationRelay.chosen(this)
         val granted = getSystemService(NotificationManager::class.java)

@@ -85,7 +85,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         alert = a
         self.accept = accept
         self.reject = reject
-        a.window.center()
+        // 메뉴 막대 앱이라 창이 다른 모니터나 다른 창 뒤에 뜰 수 있다. 포인터가 있는 화면 가운데, 다른 창 위에 띄운다.
+        let mouse = NSEvent.mouseLocation
+        if let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) {
+            let f = screen.visibleFrame, s = a.window.frame.size
+            a.window.setFrameOrigin(NSPoint(x: f.midX - s.width / 2, y: f.midY - s.height / 2))
+        } else {
+            a.window.center()
+        }
+        a.window.level = .floating
         NSApp.activate()
         a.window.makeKeyAndOrderFront(nil)
     }

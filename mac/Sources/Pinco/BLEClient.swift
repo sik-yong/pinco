@@ -1,5 +1,6 @@
 import AppKit
 import CoreBluetooth
+import os
 import PincoCore
 
 /// A안 Central.
@@ -7,6 +8,7 @@ import PincoCore
 /// 상태 원칙: 모든 콜백은 "현재 대상(target)인지"를 가장 먼저 확인한다. 취소는 비동기이므로
 /// 취소한 기기는 closing에 두고, 그 결과 콜백을 받은 뒤에만 다시 스캔한다.
 final class BLEClient: NSObject, ObservableObject {
+    private static let logger = Logger(subsystem: "dev.pinco.mac", category: "ble")
     enum State: String {
         case off = "Bluetooth 꺼짐", unauthorized = "Bluetooth 권한 필요"
         case scanning = "Galaxy 찾는 중", connecting = "연결 중", handshaking = "보안 연결 확인 중"
@@ -85,7 +87,9 @@ final class BLEClient: NSObject, ObservableObject {
     func cancelRegistration(_ reason: String = "등록 취소") { endRegistration(.unregistered, reason) }
 
     func confirmRegistration() {
-        guard state == .confirming, verifier == nil, let key = offeredKey, Date() < registerUntil else { return }
+        guard state == .confirming, verifier == nil, let key = offeredKey, Date() < registerUntil else {
+            return note("등록 승인 무시: 상태=\(state.rawValue) 확인중=\(verifier != nil) 키=\(offeredKey != nil) 시간초과=\(Date() >= registerUntil)")
+        }
         note("Galaxy에서도 등록을 누르세요.")
         authenticate(key)
     }
@@ -350,6 +354,7 @@ final class BLEClient: NSObject, ObservableObject {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         log = Array((log + ["\(f.string(from: Date()))  \(s)"]).suffix(5))
+        Self.logger.info("\(s, privacy: .public)")  // 상태 문구만 남긴다. 알림 내용은 여기로 오지 않는다
     }
 
     private func epochMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }

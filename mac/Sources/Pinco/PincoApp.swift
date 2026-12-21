@@ -101,12 +101,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func rejectAlert() { let run = reject; closeAlert(); run?() }
 }
 
-/// 메뉴바 아이콘: SF Symbol 템플릿 이미지라 밝은/어두운 메뉴바에 자동으로 맞는다.
+/// 메뉴바 아이콘: 휴대폰→노트북 화살표. 끊기면 화살표가 빠진다.
+/// HIG the-menu-bar.md › Menu bar extras: 검정과 투명만 쓴 템플릿 이미지라 밝은/어두운 메뉴바에 자동으로 맞는다.
 struct StatusIcon: View {
     @ObservedObject var ble: BLEClient
+    private static let images: [Bool: NSImage] = [true: template("MenuBarIcon"), false: template("MenuBarIconDisconnected")]
+
     var body: some View {
-        Image(systemName: ble.state == .connected ? "iphone.radiowaves.left.and.right" : "iphone.slash")
+        Image(nsImage: Self.images[ble.state == .connected]!)
             .accessibilityLabel("Pinco: \(ble.state.rawValue)")
+    }
+
+    private static func template(_ name: String) -> NSImage {
+        let image = NSImage(named: name) ?? NSImage(systemSymbolName: "iphone", accessibilityDescription: nil)!
+        image.isTemplate = true
+        return image
     }
 }
 

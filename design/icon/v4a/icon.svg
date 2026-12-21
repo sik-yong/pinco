@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>Pinco app icon</title>
+
+  <defs>
+    <linearGradient id="plum" x1="0" y1="0" x2="0.78" y2="1" gradientUnits="objectBoundingBox">
+      <stop stop-color="#593354"/>
+      <stop offset="1" stop-color="#2E1D39"/>
+    </linearGradient>
+  </defs>
+  <path fill="url(#plum)" d="M355 100H669C870 100 924 154 924 355V669C924 870 870 924 669 924H355C154 924 100 870 100 669V355C100 154 154 100 355 100Z"/>
+  <g transform="translate(80 115) scale(7.8)">
+    <path d="M27 45 H34 Q40 45 40 51 V73 Q40 79 34 79 H27 Q21 79 21 73 V51 Q21 45 27 45 Z" fill="#FFF4E4" fill-rule="evenodd"/>
+<path d="M59 45 H80 Q85 45 85 50 V65 L91 71 Q91 75 86 75 H52 Q48 75 48 71 L54 65 V50 Q54 45 59 45 Z M60 51 H79 V63 H60 Z" fill="#FFF4E4" fill-rule="evenodd"/>
+<path d="M36 36 C42 28 49 25 59 25 L57 22 Q56 20 58 19 Q59 18 61 19 L70 25 Q72 27 70 29 L62 36 Q60 38 58 36 Q57 35 58 33 L60 30 C51 30 46 32 40 39 Q38 41 36 39 Q35 38 36 36 Z" fill="#E4F0A2" fill-rule="evenodd"/>
+  </g>
+</svg>

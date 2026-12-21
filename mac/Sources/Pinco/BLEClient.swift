@@ -28,7 +28,7 @@ final class BLEClient: NSObject, ObservableObject {
     var onNotify: ((_ app: String, _ title: String, _ body: String) -> Void)?
     @Published private(set) var missed = 0  // 지난 연결 뒤로 Galaxy가 보내지 못한 알림 수
     var onCode: ((String?) -> Void)?   // 등록 확인 창을 연다. nil이면 닫는다
-    var onUnregister: (() -> Void)?
+    var onForget: (() -> Void)?        // 등록 해제. 받은 본문을 모두 지운다
     var onRegisterFailed: ((_ owned: Bool) -> Void)?   // owned: Galaxy에 이미 등록된 Mac이 있다
 
     /// 등록한 Galaxy. id는 CoreBluetooth가 이 Mac에서 붙인 식별자로 연결할 기기를 고르는 데만 쓰고,
@@ -97,7 +97,7 @@ final class BLEClient: NSObject, ObservableObject {
         send(["v": 1, "t": "AUTH", "ts": epochMs(), "nonce": v.nonce.base64EncodedString()])
     }
 
-    /// 확인되지 않은 신호이므로 등록을 지우지 않고 연결만 멈춘다.
+    /// 확인되지 않은 신호이므로 등록과 받은 본문을 지우지 않고 연결만 멈춘다.
     private func refuse(_ reason: String) {
         refused = true
         restart(reason)
@@ -118,7 +118,7 @@ final class BLEClient: NSObject, ObservableObject {
         refused = false
         UserDefaults.standard.removeObject(forKey: "galaxy")
         UserDefaults.standard.removeObject(forKey: "galaxyKey")
-        onUnregister?()
+        onForget?()
         endRegistration(.unregistered, reason)
     }
 

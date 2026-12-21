@@ -1,4 +1,5 @@
 import AppKit
+import PincoCore
 import SwiftUI
 import UserNotifications
 
@@ -24,10 +25,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         UNUserNotificationCenter.current().delegate = notifier  // 실행 완료 전에 설정해야 클릭을 받는다
         ble.onCode = { [weak self] in self?.showCode($0) }
         ble.onRegisterFailed = { [weak self] in self?.showFailure(owned: $0) }
-        ble.onUnregister = { [notifier] in notifier.clear() }
+        ble.onForget = { [notifier] in notifier.clear() }
         ble.onDummy = { [notifier] seq, body in notifier.post(title: "테스트 메시지 \(seq)", body: body) }
+        notifier.clear()  // 비정상 종료로 알림 센터에 남은 지난 실행의 카드를 지운다
         ble.onNotify = { [notifier] in notifier.post(app: $0, title: $1, body: $2) }
     }
+
+    func applicationWillTerminate(_ n: Notification) { notifier.clear() }
 
     // MARK: 등록 창
     // HIG alerts.md › Content, Buttons: 제목에 상황을 적고, 동작 이름을 버튼에 쓰고, Esc로 취소한다.
@@ -129,6 +133,8 @@ struct PincoMenu: View {
             ForEach(Array(ble.log.enumerated()), id: \.offset) { Text($0.element) }
         }
         Toggle("Mac에서 알림 받기", isOn: $notifier.enabled)
+        // 원본은 휴대폰에 남으므로 확인을 묻지 않는다.
+        Button("지금 모두 지우기") { notifier.clear() }.disabled(notifier.isEmpty)
         Divider()
         if ble.refused {
             Button("다시 연결") { ble.retry() }
@@ -155,69 +161,4 @@ struct PincoMenu: View {
     }
 
     private func ms(_ v: Int64?) -> String { v.map { "\($0)ms" } ?? "-" }
-}
-
-/// A안: 알림에는 제목만. 본문은 메모리에만 두고 클릭하면 작은 창에 보여 준다.
-/// ponytail: PoC라 보관 정책(열람 5분/미열람 1시간/20건)은 미적용, MVP에서 추가.
-final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
-    @Published var enabled = UserDefaults.standard.bool(forKey: "notify") {
-        didSet {
-            UserDefaults.standard.set(enabled, forKey: "notify")
-            guard enabled else { return }
-            UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { ok, _ in
-                if !ok { DispatchQueue.main.async { self.enabled = false } }
-            }
-        }
-    }
-    private var bodies: [String: String] = [:]
-    private var order: [String] = []  // 오래된 순
-    private var window: NSWindow?
-
-    func post(app: String = "", title: String, body: String) {
-        guard enabled else { return }
-        let id = UUID().uuidString
-        if bodies.updateValue(body, forKey: id) == nil { order.append(id) }
-        if order.count > 20 { bodies.removeValue(forKey: order.removeFirst()) }
-        let c = UNMutableNotificationContent()
-        // HIG notifications.md: Pinco 이름은 넣지 않는다(시스템이 아이콘 표시). 확정안대로 본문 칸은 비운다.
-        c.title = title.isEmpty ? app : title
-        c.subtitle = title.isEmpty ? "" : app
-        UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
-    }
-
-    /// 등록을 해제하면 받은 본문과 알림을 모두 지운다.
-    func clear() {
-        bodies = [:]
-        order = []
-        window?.close()
-        window?.contentView = nil
-        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-    }
-
-    func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
-                                withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
-        done([.banner, .list])
-    }
-
-    func userNotificationCenter(_ c: UNUserNotificationCenter, didReceive r: UNNotificationResponse,
-                                withCompletionHandler done: @escaping () -> Void) {
-        let id = r.notification.request.identifier
-        DispatchQueue.main.async { self.show(self.bodies[id] ?? "만료된 본문입니다.") }
-        done()
-    }
-
-    private func show(_ text: String) {
-        let w = window ?? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 200),
-                                   styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: true)
-        w.title = "메시지"
-        w.isReleasedWhenClosed = false
-        w.contentView = NSHostingView(rootView: ScrollView {
-            Text(text).font(.body).textSelection(.enabled)
-                .frame(maxWidth: .infinity, alignment: .leading).padding(20)
-        })
-        window = w
-        w.center()
-        NSApp.activate()
-        w.makeKeyAndOrderFront(nil)
-    }
 }

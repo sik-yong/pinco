@@ -3,7 +3,8 @@ import Foundation
 /// Galaxy→Mac 메시지. 필수 필드가 하나라도 없거나 형식·범위가 틀리면 nil.
 public enum Inbound: Equatable {
     /// relink: Galaxy가 이 링크에서 서비스를 다시 등록했으니 연결을 한 번 새로 맺어 달라는 요청.
-    case hello(app: String, relink: Bool)
+    /// code: Galaxy가 등록 중일 때 두 화면에서 비교할 6자리 숫자. 등록이 끝난 상대에게는 없다.
+    case hello(app: String, relink: Bool, code: String?)
     case dummy(seq: Int64, ts: Int64, body: String)
 
     /// epoch ms 허용 범위(1970~9999년). 이 안에서는 시각끼리 빼도 overflow가 없다.
@@ -18,9 +19,18 @@ public enum Inbound: Equatable {
         switch obj["t"] as? String {
         case "HELLO":
             guard let app = obj["app"] as? String else { return nil }
-            guard let relink = obj["relink"] else { self = .hello(app: app, relink: false); return }
-            guard CFGetTypeID(relink as CFTypeRef) == CFBooleanGetTypeID(), let relink = relink as? Bool else { return nil }
-            self = .hello(app: app, relink: relink)
+            var relink = false
+            if let value = obj["relink"] {
+                guard CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID(), let flag = value as? Bool else { return nil }
+                relink = flag
+            }
+            var code: String?
+            if let value = obj["code"] {
+                guard let digits = value as? String, digits.utf8.count == 6,
+                      digits.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
+                code = digits
+            }
+            self = .hello(app: app, relink: relink, code: code)
         case "DUMMY":
             guard let seq = integer(obj["seq"]), seq >= 1, let body = obj["body"] as? String else { return nil }
             self = .dummy(seq: seq, ts: ts, body: body)

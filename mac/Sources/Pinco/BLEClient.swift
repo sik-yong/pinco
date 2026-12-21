@@ -11,6 +11,8 @@ final class BLEClient: NSObject, ObservableObject {
         case off = "Bluetooth 꺼짐", unauthorized = "Bluetooth 권한 필요"
         case scanning = "Galaxy 찾는 중", connecting = "연결 중", handshaking = "보안 연결 확인 중"
         case waiting = "잠시 후 다시 연결", connected = "연결됨"
+        case unregistered = "Galaxy 등록 필요", confirming = "등록 확인 중"
+        case ownedElsewhere = "Galaxy에 이미 등록된 Mac이 있음"
     }
 
     static let service = CBUUID(string: "2065DDB6-FA24-45AF-BB0C-B9E1332A36A9")
@@ -22,6 +24,18 @@ final class BLEClient: NSObject, ObservableObject {
     @Published private(set) var batch: Batch?
 
     var onDummy: ((Int64, String) -> Void)?
+    var onCode: ((String?) -> Void)?   // 등록 확인 창을 연다. nil이면 닫는다
+    var onUnregister: (() -> Void)?
+    var onRegisterFailed: ((_ owned: Bool) -> Void)?   // owned: Galaxy에 이미 등록된 Mac이 있다
+
+    /// 등록한 Galaxy. CoreBluetooth가 이 Mac에서 붙인 식별자이며, 이 기기에만 연결한다.
+    /// 상대가 진짜인지 증명하지는 않으므로 실제 본문을 받기 전에 별도 인증이 필요하다.
+    @Published private(set) var registered = UserDefaults.standard.string(forKey: "galaxy").flatMap(UUID.init)
+    @Published private(set) var registering = false
+    private var registerTimer: Timer?
+    private var registerUntil = Date.distantPast
+    private var idleState: State = .unregistered   // 등록이 없을 때 보여 줄 상태
+    private var macConfirmed = false               // 이 Mac에서 등록을 승인하고 Galaxy의 확정을 기다리는 중
 
     private var central: CBCentralManager!
     private var target: CBPeripheral?
@@ -45,14 +59,72 @@ final class BLEClient: NSObject, ObservableObject {
         central = CBCentralManager(delegate: self, queue: nil)
     }
 
+    // MARK: 등록
+
+    /// 2분 동안만 새 Galaxy를 찾는다. 숫자를 비교해 양쪽에서 승인해야 저장한다.
+    func register() {
+        guard registered == nil, !registering else { return }
+        registering = true
+        registerUntil = Date(timeIntervalSinceNow: 120)
+        registerTimer = Timer.scheduledTimer(withTimeInterval: 120, repeats: false) { [weak self] _ in
+            self?.failRegistration(.unregistered, "등록 시간이 지남")
+        }
+        restart("등록 시작")
+    }
+
+    func cancelRegistration(_ reason: String = "등록 취소") { endRegistration(.unregistered, reason) }
+
+    func confirmRegistration() {
+        guard state == .confirming, !macConfirmed, Date() < registerUntil else { return }
+        macConfirmed = true
+        note("Galaxy에서도 등록을 누르세요.")
+        send(["v": 1, "t": "CONFIRM", "ts": epochMs()])
+    }
+
+    func unregister(_ reason: String = "등록 해제") {
+        registered = nil
+        UserDefaults.standard.removeObject(forKey: "galaxy")
+        onUnregister?()
+        endRegistration(.unregistered, reason)
+    }
+
+    private func endRegistration(_ idle: State, _ reason: String) {
+        registerTimer?.invalidate()
+        registering = false
+        idleState = idle
+        restart(reason)
+    }
+
+    private func failRegistration(_ idle: State, _ reason: String) {
+        endRegistration(idle, reason)
+        onRegisterFailed?(idle == .ownedElsewhere)
+    }
+
+    /// 지금 하던 연결이나 대기를 끝내고 등록 상태에 맞게 처음부터 다시 한다.
+    private func restart(_ reason: String) {
+        if target != nil { return close(reason, scanAfter: 0) }
+        note(reason)
+        if closing != nil { scanDelay = 0; return }
+        guard central.state == .poweredOn else { return }
+        central.stopScan()
+        timer?.invalidate()
+        reusedLink = false
+        scan()
+    }
+
+    private func allowed(_ p: CBPeripheral) -> Bool {
+        registered.map { $0 == p.identifier } ?? registering
+    }
+
     // MARK: 연결 흐름
 
     private func scan() {
         guard central.state == .poweredOn else { return }
+        guard registered != nil || registering else { state = idleState; return }
         // 앱이 꺼진 뒤에도 macOS가 링크를 20초 넘게 유지할 수 있다. 그동안 Galaxy는 발견 신호를 보내지
         // 않을 수 있으므로, 이미 연결된 기기가 있으면 스캔 없이 바로 쓴다.
         // 다른 앱이 잡은 링크도 목록에 남으므로, 재사용이 실패한 다음에는 반드시 실제 스캔을 한다.
-        if !reusedLink, let p = central.retrieveConnectedPeripherals(withServices: [Self.service]).first {
+        if !reusedLink, let p = central.retrieveConnectedPeripherals(withServices: [Self.service]).first(where: allowed) {
             reusedLink = true
             note("유지된 연결 사용")
             return adopt(p)
@@ -109,6 +181,8 @@ final class BLEClient: NSObject, ObservableObject {
         tx = nil; rx = nil
         reassembler.reset()
         endBatch()
+        macConfirmed = false
+        onCode?(nil)
     }
 
     private func arm(_ seconds: TimeInterval, _ action: @escaping (BLEClient) -> Void) {
@@ -121,20 +195,26 @@ final class BLEClient: NSObject, ObservableObject {
     // MARK: 시험 배치 (한 번에 하나)
 
     func requestDummies(n: Int, size: Int, text: String) {
-        guard state == .connected, batch?.finished ?? true, let p = target else { return }
-        let json: [String: Any] = ["v": 1, "t": "SEND", "ts": epochMs(), "n": n, "size": size, "text": text]
+        guard state == .connected, batch?.finished ?? true else { return }
+        guard send(["v": 1, "t": "SEND", "ts": epochMs(), "n": n, "size": size, "text": text]) else { return }
+        batch = Batch(expected: n)
+        note("시험 요청 \(n)개 · \(size)B · \(text)")
+        armBatchDeadline()
+    }
+
+    @discardableResult
+    private func send(_ json: [String: Any]) -> Bool {
+        guard let p = target else { return false }
         msgId &+= 1
         // .withResponse 최대값은 long write(prepare/execute)를 포함하므로 쓰지 않는다.
         // .withoutResponse 최대값 = ATT MTU − 3 → 조각 하나가 단일 ATT Write에 들어간다.
         guard let data = try? JSONSerialization.data(withJSONObject: json),
               let frames = Frame.split(data, msgId: msgId,
                                        maxValueLength: p.maximumWriteValueLength(for: .withoutResponse))
-        else { return }
-        batch = Batch(expected: n)
+        else { return false }
         pendingFrames = frames
-        note("시험 요청 \(n)개 · \(size)B · \(text)")
         writeNextFrame()
-        armBatchDeadline()
+        return true
     }
 
     /// didWrite 응답을 받을 때마다 다음 조각 하나만 보낸다.
@@ -166,7 +246,7 @@ final class BLEClient: NSObject, ObservableObject {
 
     private func handle(_ data: Data) {
         switch (state, Inbound(data)) {
-        case (.handshaking, .hello(let app, let relink)):
+        case (.handshaking, .hello(let app, let relink, let code)):
             timer?.invalidate()
             if relink {
                 reusedLink = true  // 정리 중인 옛 링크를 다시 쓰지 않고 반드시 스캔한다
@@ -178,10 +258,29 @@ final class BLEClient: NSObject, ObservableObject {
             retryDelay = 2
             reusedLink = false
             relinked = false
+            if registered == nil {
+                // 숫자가 없으면 Galaxy가 이미 다른 등록을 갖고 있어 두 화면을 비교할 수 없다.
+                guard let code else { return failRegistration(.ownedElsewhere, "Galaxy에 기존 등록이 있음") }
+                state = .confirming
+                onCode?(code)
+                return
+            }
+            // 등록한 Galaxy가 다시 등록을 요구하면 저쪽 등록이 지워진 것이다.
+            if code != nil { return unregister("Galaxy에서 등록이 해제됨") }
             state = .connected
             note("연결됨 (Galaxy \(app))")
         case (.handshaking, _):
             reconnectLater("잘못된 첫 메시지")
+        case (.confirming, .hello(let app, false, nil)) where macConfirmed:
+            guard let p = target else { return }
+            guard Date() < registerUntil else { return failRegistration(.unregistered, "등록 시간이 지남") }
+            registered = p.identifier
+            UserDefaults.standard.set(p.identifier.uuidString, forKey: "galaxy")
+            registerTimer?.invalidate()
+            registering = false
+            macConfirmed = false
+            state = .connected
+            note("등록 완료 (Galaxy \(app))")
         case (.connected, .dummy(let seq, let ts, let body)):
             if var b = batch, !b.finished {
                 b.record(seq: seq, latencyMs: epochMs() - ts)
@@ -222,7 +321,7 @@ extension BLEClient: CBCentralManagerDelegate {
 
     func centralManager(_ c: CBCentralManager, didDiscover p: CBPeripheral,
                         advertisementData: [String: Any], rssi: NSNumber) {
-        guard state == .scanning, target == nil else { return }
+        guard state == .scanning, target == nil, allowed(p) else { return }
         c.stopScan()
         reusedLink = false
         note("Galaxy 발견 (RSSI \(rssi))")
@@ -292,7 +391,14 @@ extension BLEClient: CBPeripheralDelegate {
 
     func peripheral(_ p: CBPeripheral, didUpdateNotificationStateFor ch: CBCharacteristic, error: Error?) {
         guard p === target, ch === tx else { return }
-        if let error { return reconnectLater("구독 거절: \(error.localizedDescription)") }
+        if let error {
+            // Galaxy가 등록하지 않은 Mac으로 거절했다. 반복해서 연결하지 않고 사용자를 기다린다.
+            if (error as? CBATTError)?.code == .insufficientAuthorization {
+                if registered != nil { return unregister("Galaxy에서 등록이 해제됨") }
+                return failRegistration(.ownedElsewhere, "Galaxy에 기존 등록이 있음")
+            }
+            return reconnectLater("구독 거절: \(error.localizedDescription)")
+        }
         if !ch.isNotifying { return reconnectLater("구독 해제됨") }
         note("구독 성공, Galaxy 응답 대기")
     }
@@ -308,7 +414,7 @@ extension BLEClient: CBPeripheralDelegate {
     func peripheral(_ p: CBPeripheral, didWriteValueFor ch: CBCharacteristic, error: Error?) {
         guard p === target, ch === rx else { return }
         if let error {
-            return reconnectLater("시험 요청 거절: \(error.localizedDescription)")
+            return reconnectLater("요청 거절: \(error.localizedDescription)")
         }
         writeNextFrame()
     }

@@ -37,6 +37,8 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
+import java.security.SecureRandom
+import java.util.Locale
 import java.util.UUID
 
 private val SERVICE_UUID = UUID.fromString("2065DDB6-FA24-45AF-BB0C-B9E1332A36A9")
@@ -56,6 +58,19 @@ class PeripheralService : Service() {
     private var registered: BluetoothGattService? = null
     private var refreshedLink: BluetoothDevice? = null   // 이 링크에서 서비스를 다시 등록한 Mac
     private val prefs by lazy { getSharedPreferences("ble", MODE_PRIVATE) }
+    // 등록: 두 화면의 숫자를 사용자가 비교하고 양쪽에서 승인해야 이 Mac의 주소를 저장한다.
+    private val owner get() = prefs.getString(OWNER, null)
+    private var registerUntil = 0L                       // 등록 가능 시각(elapsedRealtime). 0이면 등록 중 아님
+    private var macConfirmed = false
+    private var finalizing = false                       // 확정 HELLO를 보내고 Mac의 수신 확인을 기다리는 중
+    private val recheckBond = Runnable {
+        val mac = owner ?: return@Runnable
+        withPermission {
+            val adapter = manager.adapter ?: return@withPermission
+            if (adapter.isEnabled && adapter.getRemoteDevice(mac).bondState == BluetoothDevice.BOND_NONE) unregister(UNPAIRED)
+        }
+    }
+    private val expireRegistration = Runnable { fail(REGISTER_FAILED) }
     private var peer: BluetoothDevice? = null
     private var closingPeer = false
     private val linkMtus = mutableMapOf<BluetoothDevice, Int>()
@@ -72,6 +87,12 @@ class PeripheralService : Service() {
 
     private val bluetoothState = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
+            if (intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
+                val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
+                val bond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
+                if (bond == BluetoothDevice.BOND_NONE && device != null && device.address == owner) unregister(UNPAIRED)
+                return
+            }
             if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return
             withPermission {
                 when (manager.adapter?.state) {
@@ -90,7 +111,27 @@ class PeripheralService : Service() {
     override fun onBind(intent: Intent): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        when (intent?.action) {
+            ACTION_CONFIRM -> {
+                // 화면에 보였던 숫자의 연결이 그대로일 때만 승인한다.
+                if (PocStatus.code != null && PocStatus.code == intent.getStringExtra(EXTRA_CODE)) {
+                    PocStatus.confirmed = true
+                    PocStatus.update("Mac에서도 등록을 누르세요.")
+                    withPermission { finishRegistration() }
+                }
+                if (!PocStatus.running) stopSelf()
+                return START_NOT_STICKY
+            }
+            ACTION_UNREGISTER -> {
+                unregister("등록을 해제했습니다.")
+                return START_NOT_STICKY
+            }
+        }
         if (PocStatus.running) return START_NOT_STICKY
+        if (owner == null && intent?.action != ACTION_REGISTER) {
+            fail("먼저 Mac을 등록해 주세요.")
+            return START_NOT_STICKY
+        }
         if (BLE_PERMISSIONS.any { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }) {
             fail("주변 기기 권한이 필요합니다.")
             return START_NOT_STICKY
@@ -112,8 +153,14 @@ class PeripheralService : Service() {
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
             PocStatus.running = true
             PocStatus.update("테스트 준비 중")
+            if (owner == null) {
+                registerUntil = SystemClock.elapsedRealtime() + REGISTER_MS
+                main.postDelayed(expireRegistration, REGISTER_MS)
+            }
             // Bluetooth broadcasts can come from a privileged process outside the system UID.
-            registerReceiver(bluetoothState, IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED), RECEIVER_EXPORTED)
+            val changes = IntentFilter(BluetoothAdapter.ACTION_STATE_CHANGED)
+            changes.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
+            registerReceiver(bluetoothState, changes, RECEIVER_EXPORTED)
             observingBluetooth = true
             openServer()
         }
@@ -125,6 +172,10 @@ class PeripheralService : Service() {
         val adapter = manager.adapter
         if (adapter == null) return fail("이 기기에서 Bluetooth를 사용할 수 없습니다.")
         if (!adapter.isEnabled) return PocStatus.update("Bluetooth를 켜 주세요.")
+        // 앱이 꺼진 동안 페어링이 지워졌으면 등록도 지운다. Bluetooth가 켜진 직후에는 목록이 덜 준비됐을 수
+        // 있어 잠시 뒤 확인하며, 그 전에도 페어링되지 않은 기기의 구독은 받지 않는다.
+        main.removeCallbacks(recheckBond)
+        main.postDelayed(recheckBond, 5_000)
         advertiser = adapter.bluetoothLeAdvertiser
             ?: return fail("Mac 연결 준비에 실패했습니다.", "BLE advertiser를 사용할 수 없음")
         val gatt = manager.openGattServer(this, callback(++generation))
@@ -172,6 +223,56 @@ class PeripheralService : Service() {
     private fun subscriptionKey(device: BluetoothDevice, service: BluetoothGattService) =
         "${device.address} ${service.instanceId}"
 
+    private fun maySubscribe(device: BluetoothDevice): Boolean {
+        val mac = owner ?: return SystemClock.elapsedRealtime() < registerUntil
+        return device.address == mac && device.bondState == BluetoothDevice.BOND_BONDED
+    }
+
+    /**
+     * 양쪽 승인이 모두 끝나면 숫자 없는 HELLO로 Mac에 알린다. 저장은 Mac이 받은 것을 확인한 뒤에 한다.
+     * 그 사이 끊기면 저장하지 않으므로, Mac만 등록된 경우에도 다음 등록 때 code를 보고 스스로 지운다.
+     */
+    private fun finishRegistration() {
+        val gatt = server ?: return
+        val device = peer ?: return
+        if (PocStatus.code == null || !PocStatus.confirmed || !macConfirmed || finalizing || closingPeer || outgoing != null) return
+        if (!mayRegister(device)) return fail(REGISTER_FAILED)
+        finalizing = true
+        sendMessage(gatt, device, message("HELLO").put("app", APP_VERSION))
+    }
+
+    private fun mayRegister(device: BluetoothDevice) =
+        SystemClock.elapsedRealtime() < registerUntil && device.bondState == BluetoothDevice.BOND_BONDED
+
+    private fun saveRegistration(device: BluetoothDevice) {
+        // 확정 HELLO를 보내는 사이 시간이 지났거나 페어링이 지워졌을 수 있다.
+        if (!mayRegister(device)) return fail(REGISTER_FAILED)
+        // 저장에 실패하면 다음 실행에서 등록이 사라지므로 결과를 확인한다.
+        if (!prefs.edit().putString(OWNER, device.address).putString(OWNER_NAME, device.name ?: "Mac").commit()) {
+            return fail("등록 정보를 저장하지 못했습니다.")
+        }
+        main.removeCallbacks(expireRegistration)
+        registerUntil = 0
+        clearCode()
+        PocStatus.update("Mac과 연결됨")
+    }
+
+    private fun waitingText() =
+        if (owner == null) "Mac의 메뉴 막대에서 Pinco를 열고 Galaxy 등록을 선택하세요." else "Mac 연결 대기 중"
+
+    private fun clearCode() {
+        macConfirmed = false
+        finalizing = false
+        PocStatus.confirmed = false
+        PocStatus.code = null
+    }
+
+    private fun unregister(reason: String) {
+        // LAST_MAC은 승인 정보가 아니라 macOS가 기억하는 handle 기록이라 다시 등록할 때 필요하다.
+        val removed = prefs.edit().remove(OWNER).remove(OWNER_NAME).commit()
+        fail(if (removed) reason else "등록을 해제하지 못했습니다. 다시 시도해 주세요.")
+    }
+
     private fun startAdvertising() {
         val radio = advertiser ?: return
         if (advertising != null || peer != null) return
@@ -179,7 +280,7 @@ class PeripheralService : Service() {
             override fun onStartSuccess(settingsInEffect: AdvertiseSettings) {
                 main.post {
                     if (advertising === this && peer == null) {
-                        PocStatus.update("Mac 연결 대기 중")
+                        PocStatus.update(waitingText())
                         withPermission { startBoost(radio) }
                     }
                 }
@@ -307,6 +408,11 @@ class PeripheralService : Service() {
             val valid = (peer == null || peer == device) && !closingPeer && current && isCccd(descriptor) &&
                 !preparedWrite && offset == 0 && (enable || disable)
             if (!responseNeeded) return@dispatch
+            if (valid && enable && !maySubscribe(device)) {
+                gatt.sendResponse(device, requestId, BluetoothGatt.GATT_INSUFFICIENT_AUTHORIZATION, 0, null)
+                PocStatus.note("등록하지 않은 기기의 연결을 거절함")
+                return@dispatch
+            }
             if (valid && enable && peer == device && (outgoing != null || batch != null)) {
                 gatt.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
                 disconnect(gatt, device, "전송 중 새 CCCD 구독 요청")
@@ -322,11 +428,23 @@ class PeripheralService : Service() {
                 registered?.let { prefs.edit().putString(LAST_MAC, subscriptionKey(device, it)).apply() }
                 clearAssembly()
                 stopAdvertising()
-                PocStatus.update("Mac과 연결됨")
-                PocStatus.note("ATT MTU ${linkMtus[device] ?: 23}")
+                clearCode()
                 val hello = message("HELLO").put("app", APP_VERSION)
                 // 다시 등록한 링크에서는 macOS가 다음 Service Changed를 버릴 수 있어 새 연결을 요청한다.
                 if (refreshedLink == device) hello.put("relink", true)
+                else if (owner == null) {
+                    val code = "%06d".format(Locale.ROOT, SecureRandom().nextInt(1_000_000))
+                    hello.put("code", code)
+                    PocStatus.code = code
+                }
+                PocStatus.update(
+                    when {
+                        owner != null -> "Mac과 연결됨"
+                        PocStatus.code != null -> "두 화면의 숫자를 확인하세요."
+                        else -> waitingText()
+                    },
+                )
+                PocStatus.note("ATT MTU ${linkMtus[device] ?: 23}")
                 sendMessage(gatt, device, hello)
             } else if (disable && peer == device) {
                 if (outgoing != null || batch != null) {
@@ -353,8 +471,19 @@ class PeripheralService : Service() {
                 gatt.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
                 return@dispatch
             }
+            var confirm = false
             val request = try {
-                acceptFrame(value)?.let(::parseSend)
+                acceptFrame(value)?.let(::parseMessage)?.let { json ->
+                    // 등록 확인 중에는 CONFIRM만, 등록된 뒤에는 SEND만 받는다.
+                    if (PocStatus.code != null) {
+                        require(json.opt("t") == "CONFIRM")
+                        confirm = true
+                        null
+                    } else {
+                        require(owner != null)
+                        parseSend(json)
+                    }
+                }
             } catch (_: IllegalArgumentException) {
                 clearAssembly()
                 gatt.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
@@ -365,6 +494,10 @@ class PeripheralService : Service() {
                 return@dispatch
             }
             val acknowledged = gatt.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
+            if (confirm && acknowledged) {
+                macConfirmed = true
+                finishRegistration()
+            }
             if (request != null && acknowledged) {
                 batch = request
                 PocStatus.note("더미 전송 시작 · ${request.count}건")
@@ -385,6 +518,7 @@ class PeripheralService : Service() {
                 sendNextFrame(gatt, device, message)
             } else {
                 outgoing = null
+                if (finalizing) saveRegistration(device) else finishRegistration()
                 sendNextDummy(gatt, device)
             }
         }
@@ -418,7 +552,7 @@ class PeripheralService : Service() {
         receiving = null
     }
 
-    private fun parseSend(bytes: ByteArray): SendBatch {
+    private fun parseMessage(bytes: ByteArray): JSONObject {
         val json = try {
             val text = Charsets.UTF_8.newDecoder().decode(ByteBuffer.wrap(bytes)).toString()
             val tokens = JSONTokener(text)
@@ -430,13 +564,18 @@ class PeripheralService : Service() {
         } catch (error: JSONException) {
             throw IllegalArgumentException("JSON", error)
         }
-        require(json.opt("v") == 1 && json.opt("t") == "SEND")
+        require(json.opt("v") == 1)
         val timestamp = when (val value = json.opt("ts")) {
             is Int -> value.toLong()
             is Long -> value
             else -> throw IllegalArgumentException("ts")
         }
         require(timestamp in 0L..253_402_300_799_999L)
+        return json
+    }
+
+    private fun parseSend(json: JSONObject): SendBatch {
+        require(json.opt("t") == "SEND")
         val count = json.opt("n") as? Int
         val size = json.opt("size") as? Int
         require(count != null && count in 1..200 && size != null && size in 0..3500)
@@ -484,6 +623,7 @@ class PeripheralService : Service() {
 
     private fun disconnect(gatt: BluetoothGattServer, device: BluetoothDevice, reason: String) {
         closingPeer = true
+        clearCode()
         clearAssembly()
         outgoing = null
         batch = null
@@ -495,6 +635,7 @@ class PeripheralService : Service() {
     private fun resetConnection() {
         peer = null
         closingPeer = false
+        clearCode()
         clearAssembly()
         outgoing = null
         batch = null
@@ -502,7 +643,7 @@ class PeripheralService : Service() {
 
     private fun releaseSubscription() {
         resetConnection()
-        PocStatus.update("Mac 연결 대기 중")
+        PocStatus.update(waitingText())
         startAdvertising()
     }
 
@@ -544,10 +685,14 @@ class PeripheralService : Service() {
     private fun fail(reason: String, detail: String? = null) {
         if (detail != null) PocStatus.note(detail)
         stopReason = reason
+        registerUntil = 0
+        closeServer()  // 종료를 기다리는 동안 늦은 콜백이 등록이나 전송을 이어 가지 못하게 한다
         stopSelf()
     }
 
     override fun onDestroy() {
+        main.removeCallbacks(expireRegistration)
+        main.removeCallbacks(recheckBond)
         if (observingBluetooth) unregisterReceiver(bluetoothState)
         closeServer()
         stopForeground(STOP_FOREGROUND_REMOVE)
@@ -556,10 +701,19 @@ class PeripheralService : Service() {
         super.onDestroy()
     }
 
-    private companion object {
-        const val BOOST_MS = 30_000
-        const val LAST_MAC = "last_mac"
-        var nextId = 0
-        var sequence = 0L
+    companion object {
+        const val ACTION_REGISTER = "register"
+        const val ACTION_CONFIRM = "confirm"
+        const val ACTION_UNREGISTER = "unregister"
+        const val EXTRA_CODE = "code"
+        const val OWNER = "owner"
+        const val OWNER_NAME = "owner_name"
+        private const val REGISTER_FAILED = "Mac을 등록하지 못했습니다. Mac과 휴대폰에서 등록을 다시 시작하세요."
+        private const val UNPAIRED = "Mac과의 페어링이 지워져 등록을 해제했습니다."
+        private const val REGISTER_MS = 120_000L
+        private const val BOOST_MS = 30_000
+        private const val LAST_MAC = "last_mac"
+        private var nextId = 0
+        private var sequence = 0L
     }
 }

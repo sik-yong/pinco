@@ -37,7 +37,8 @@ offset 8  ...  payload   메시지 UTF-8 바이트의 index번째 조각
 - 수신 측은 미완성 메시지를 하나만 가진다. 새 index 0이 오면 이전 미완성을 버리고 대체한다. 기대한 다음 index가 아닌 조각(중복·순서 오류), 같은 메시지에서 msgId·count 변경, version 불일치는 그 메시지를 폐기한다.
 - 재조립 만료: 마지막 정상 조각 수신 시각부터 5초(실측에서 3,500바이트 한 건에 약 3.4초가 걸려 첫 조각 기준에서 변경). 연결이 끊기면 미완성을 버린다.
 - 재조립이 끝난 뒤에만 strict UTF-8 디코딩(잘못된 바이트는 폐기, 대체 문자 금지)과 JSON 파싱을 한다.
-- RX의 ATT Write 응답은 "조각 수신 확인"일 뿐이다. Galaxy는 마지막 조각에서 구문·범위 오류가 있거나 SEND 처리 중 새 SEND가 오면 GATT 오류 응답을 돌려준다.
+- RX의 ATT Write 응답은 "조각 수신 확인"일 뿐이다. Galaxy는 마지막 조각에서 구문·범위 오류가 있거나, 등록 상태에 맞지 않는 종류이거나, SEND 처리 중 새 SEND가 오면 GATT 오류 응답을 돌려준다.
+- 등록하지 않은 기기의 구독은 `Insufficient Authorization`(0x08)으로 거절한다.
 - HELLO는 보호된 CCCD 구독 성공 직후 1회 보내며, 앱 수준 인증의 증거가 아니다.
 
 ## 메시지 (재조립된 UTF-8 JSON)
@@ -48,7 +49,20 @@ offset 8  ...  payload   메시지 UTF-8 바이트의 index번째 조각
 |---|---|---|---|
 | `DUMMY` | Galaxy→Mac | `seq`(int), `body`(string) | 더미 알림. `seq`는 앱 프로세스 시작 후 1부터 계속 증가한다. Mac은 수신 시각과 `ts` 차이(기기 간 시계 차 포함), seq 누락·중복을 기록한다. |
 | `SEND` | Mac→Galaxy | `n`(int, 1~200), `size`(int, body 바이트 목표, 0~3500), `text`(`"ascii"`\|`"ko"`\|`"emoji"`) | PoC 자동 시험용. Galaxy가 DUMMY를 n개 연속 전송한다. body는 완전한 코드포인트(ascii 1B, 한글 3B, emoji 4B)를 반복해 `size` 이하 최대 길이로 만든다. |
-| `HELLO` | Galaxy→Mac | `app`(string, 버전), `relink`(bool, 선택) | 구독 직후 1회. Mac은 이 메시지를 받아야 "연결됨"으로 표시한다. `relink`가 true면 Galaxy가 이 링크에서 서비스를 다시 등록한 것이므로, Mac은 연결을 끊고 바로 한 번 새로 맺는다. 다음 HELLO도 true면 재시도 간격을 늘린다(그 링크에서는 macOS가 다음 Service Changed를 버릴 수 있음). |
+| `CONFIRM` | Mac→Galaxy | — | 사용자가 Mac에서 등록을 승인했다. 등록 확인 중에만 유효하다. |
+| `HELLO` | Galaxy→Mac | `app`(string, 버전), `relink`(bool, 선택), `code`(숫자 6자리 string, 선택) | 구독 직후 1회, 등록 확정 때 1회 더. `code`가 있으면 등록 확인 중이다. Mac은 이 메시지를 받아야 "연결됨"으로 표시한다. `relink`가 true면 Galaxy가 이 링크에서 서비스를 다시 등록한 것이므로, Mac은 연결을 끊고 바로 한 번 새로 맺는다. 다음 HELLO도 true면 재시도 간격을 늘린다(그 링크에서는 macOS가 다음 Service Changed를 버릴 수 있음). |
+
+### 등록
+
+서로 등록한 한 쌍만 연결한다. Galaxy는 Mac의 주소를, Mac은 CoreBluetooth의 기기 식별자를 저장한다.
+
+1. 사용자가 양쪽에서 등록을 시작한다. 누른 때부터 2분 동안만 새 상대를 받으며 도중에 늘리지 않는다. 등록이 없고 등록 중도 아니면 Galaxy는 발견 신호를 보내지 않고 Mac은 찾지 않는다.
+2. Galaxy는 구독한 Mac에 새로 만든 `code`를 HELLO로 보낸다(`relink`면 새 연결에서 보낸다). 양쪽이 숫자를 보여 주고 사용자가 비교한다.
+3. Mac에서 승인하면 `CONFIRM`을 보낸다. Galaxy는 `CONFIRM`과 자기 쪽 승인을 모두 받고 그 Mac이 페어링된 상태일 때 `code` 없는 HELLO를 보내고, 그 Indication의 수신 확인이 오면 저장한다.
+4. Mac은 직접 승인한 뒤 `code` 없는 HELLO를 받아야 저장하고 "연결됨"으로 표시한다. 도중에 끊기면 새 숫자로 다시 시작한다. 확정 순간에 한쪽만 저장된 경우: Mac만 저장했으면 다음 등록에서 `code`를 받고 스스로 지우며, Galaxy만 저장했으면 Mac이 Galaxy에서 기존 등록을 해제하라고 안내한다.
+
+- 등록 해제는 각 기기에서 한다. 등록한 Galaxy가 0x08로 거절하거나 `code`를 보내면 Mac도 등록을 지운다. Mac과의 페어링이 지워지면 Galaxy도 등록을 지운다.
+- 한계: Mac의 기기 식별자는 상대가 진짜 Galaxy라는 증명이 아니다. 실제 알림 본문을 보내기 전에 송신 기기 인증을 따로 정한다.
 
 예시:
 ```json

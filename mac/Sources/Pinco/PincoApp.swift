@@ -22,8 +22,64 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillFinishLaunching(_ n: Notification) {
         UNUserNotificationCenter.current().delegate = notifier  // 실행 완료 전에 설정해야 클릭을 받는다
+        ble.onCode = { [weak self] in self?.showCode($0) }
+        ble.onRegisterFailed = { [weak self] in self?.showFailure(owned: $0) }
+        ble.onUnregister = { [notifier] in notifier.clear() }
         ble.onDummy = { [notifier] seq, body in notifier.post(seq: seq, body: body) }
     }
+
+    // MARK: 등록 창
+    // HIG alerts.md › Content, Buttons: 제목에 상황을 적고, 동작 이름을 버튼에 쓰고, Esc로 취소한다.
+    // 떠 있는 동안에도 BLE 콜백을 받고 끊기면 닫아야 하므로 modal로 띄우지 않는다.
+
+    private var alert: NSAlert?
+    private var accept: (() -> Void)?
+    private var reject: (() -> Void)?
+
+    private func showCode(_ code: String?) {
+        guard let code else { return closeAlert() }
+        // 읽지 않고 Return으로 넘기지 않도록 기본 버튼을 두지 않는다.
+        show("Galaxy의 숫자가 \(code.prefix(3)) \(code.suffix(3))인가요?", "두 화면의 숫자가 같을 때만 등록하세요.",
+             button: "등록", isDefault: false,
+             accept: { [ble] in ble.confirmRegistration() }, reject: { [ble] in ble.cancelRegistration() })
+    }
+
+    private func showFailure(owned: Bool) {
+        show(owned ? "Galaxy에 이미 등록된 Mac이 있습니다" : "Galaxy를 등록하지 못했습니다",
+             owned ? "휴대폰의 Pinco에서 등록을 해제하고 Mac 등록을 누른 다음 다시 시도하세요."
+                   : "휴대폰의 Pinco에서 Mac 등록을 누른 다음 다시 시도하세요.",
+             button: "다시 시도", isDefault: true, accept: { [ble] in ble.register() }, reject: {})
+    }
+
+    private func show(_ title: String, _ detail: String, button: String, isDefault: Bool,
+                      accept: @escaping () -> Void, reject: @escaping () -> Void) {
+        closeAlert()
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = detail
+        let first = a.addButton(withTitle: button), cancel = a.addButton(withTitle: "취소")
+        if !isDefault { first.keyEquivalent = "" }
+        cancel.keyEquivalent = "\u{1b}"
+        first.target = self; first.action = #selector(acceptAlert)
+        cancel.target = self; cancel.action = #selector(rejectAlert)
+        a.layout()
+        alert = a
+        self.accept = accept
+        self.reject = reject
+        a.window.center()
+        NSApp.activate()
+        a.window.makeKeyAndOrderFront(nil)
+    }
+
+    private func closeAlert() {
+        alert?.window.orderOut(nil)
+        alert = nil
+        accept = nil
+        reject = nil
+    }
+
+    @objc private func acceptAlert() { let run = accept; closeAlert(); run?() }
+    @objc private func rejectAlert() { let run = reject; closeAlert(); run?() }
 }
 
 /// 메뉴바 아이콘: SF Symbol 템플릿 이미지라 밝은/어두운 메뉴바에 자동으로 맞는다.
@@ -64,7 +120,25 @@ struct PincoMenu: View {
         }
         Toggle("Mac 알림 보기", isOn: $notifier.enabled)
         Divider()
+        if ble.registered != nil {
+            Button("Galaxy 등록 해제…", action: confirmUnregister)
+        } else if ble.registering {
+            Button("Galaxy 등록 취소") { ble.cancelRegistration() }
+        } else {
+            Button("Galaxy 등록…") { ble.register() }.disabled(ble.state == .off || ble.state == .unauthorized)
+        }
+        Divider()
         Button("Pinco 종료") { NSApp.terminate(nil) }.keyboardShortcut("q")
+    }
+
+    private func confirmUnregister() {
+        let alert = NSAlert()
+        alert.messageText = "이 Galaxy의 등록을 해제할까요?"
+        alert.informativeText = "다시 연결하려면 Mac과 휴대폰에서 모두 등록해야 합니다."
+        alert.addButton(withTitle: "등록 해제")
+        alert.addButton(withTitle: "취소").keyEquivalent = "\u{1b}"
+        NSApp.activate()
+        if alert.runModal() == .alertFirstButtonReturn { ble.unregister() }
     }
 
     private func ms(_ v: Int64?) -> String { v.map { "\($0)ms" } ?? "-" }
@@ -94,6 +168,15 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
         // HIG notifications.md: 앱 이름은 넣지 않고(시스템이 아이콘 표시), 확정안대로 본문 칸은 비운다.
         c.title = "테스트 메시지 \(seq)"
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
+    }
+
+    /// 등록을 해제하면 받은 본문과 알림을 모두 지운다.
+    func clear() {
+        bodies = [:]
+        order = []
+        window?.close()
+        window?.contentView = nil
+        UNUserNotificationCenter.current().removeAllDeliveredNotifications()
     }
 
     func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,

@@ -5,11 +5,13 @@ final class MessageTests: XCTestCase {
     func parse(_ s: String) -> Inbound? { Inbound(Data(s.utf8)) }
 
     func testValid() {
-        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1797559200000,"app":"0.1"}"#), .hello(app: "0.1", relink: false, code: nil))
-        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","relink":true}"#), .hello(app: "x", relink: true, code: nil))
-        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","code":"012345"}"#), .hello(app: "x", relink: false, code: "012345"))
-        for bad in [#""12345""#, #""1234567""#, #""12a456""#, #""１２３４５６""#, "123456", "null"] {
-            XCTAssertNil(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","code":\#(bad)}"#), bad)
+        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1797559200000,"app":"0.1"}"#), .hello(app: "0.1", relink: false, key: nil))
+        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","relink":true}"#), .hello(app: "x", relink: true, key: nil))
+        let key = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEJ0cO822bzgZz6ohSSetMUqoqQ8epco8f8nElP0X8JMaD7UoFv44TC3z8Z4aFayYnY3yqC+uFtuuWbN+aPkf/JQ=="
+        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","key":"\#(key)"}"#),
+                       .hello(app: "x", relink: false, key: Data(base64Encoded: key)))
+        for bad in [#""""#, #""AAAA""#, "1", "null"] {
+            XCTAssertNil(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","key":\#(bad)}"#), bad)
         }
         XCTAssertNil(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","relink":1}"#))
         XCTAssertEqual(parse(#"{"v":1,"t":"DUMMY","ts":1797559200000,"seq":7,"body":"한🙂"}"#),
@@ -21,9 +23,9 @@ final class MessageTests: XCTestCase {
                        .notify(app: "메시지", title: "", body: "줄\n🙂"))
         XCTAssertNil(parse(#"{"v":1,"t":"NOTIFY","ts":1,"app":"","title":"a","body":"b"}"#))
         XCTAssertNil(parse(#"{"v":1,"t":"NOTIFY","ts":1,"app":"a","title":"b"}"#))
-        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","missed":3}"#), .hello(app: "x", relink: false, code: nil, missed: 3))
+        XCTAssertEqual(parse(#"{"v":1,"t":"READY","ts":1,"missed":3}"#), .ready(missed: 3))
         for bad in ["0", "-1", "true", "1.5", "99999999999"] {
-            XCTAssertNil(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","missed":\#(bad)}"#), bad)
+            XCTAssertNil(parse(#"{"v":1,"t":"READY","ts":1,"missed":\#(bad)}"#), bad)
         }
     }
 

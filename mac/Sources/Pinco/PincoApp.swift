@@ -40,8 +40,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showCode(_ code: String?) {
         guard let code else { return closeAlert() }
         // 읽지 않고 Return으로 넘기지 않도록 기본 버튼을 두지 않는다.
-        show("Galaxy의 숫자가 \(code.prefix(3)) \(code.suffix(3))인가요?", "두 화면의 숫자가 같을 때만 등록하세요.",
-             button: "등록", isDefault: false,
+        show("Galaxy에도 같은 숫자가 보이나요?", "숫자가 모두 같을 때만 등록하세요.",
+             button: "등록", isDefault: false, digits: code,
              accept: { [ble] in ble.confirmRegistration() }, reject: { [ble] in ble.cancelRegistration() })
     }
 
@@ -52,12 +52,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
              button: "다시 시도", isDefault: true, accept: { [ble] in ble.register() }, reject: {})
     }
 
-    private func show(_ title: String, _ detail: String, button: String, isDefault: Bool,
+    private func show(_ title: String, _ detail: String, button: String, isDefault: Bool, digits: String? = nil,
                       accept: @escaping () -> Void, reject: @escaping () -> Void) {
         closeAlert()
         let a = NSAlert()
         a.messageText = title
         a.informativeText = detail
+        if let digits {
+            let d = Array(digits), groups = stride(from: 0, to: d.count, by: 5).map { String(d[$0..<min($0 + 5, d.count)]) }
+            let label = NSTextField(labelWithString: groups.prefix(3).joined(separator: "  ") + "\n" + groups.dropFirst(3).joined(separator: "  "))
+            label.font = .monospacedDigitSystemFont(ofSize: 17, weight: .semibold)
+            label.setAccessibilityLabel(groups.map { $0.map(String.init).joined(separator: " ") }.joined(separator: ", "))
+            label.sizeToFit()
+            a.accessoryView = label
+        }
         let first = a.addButton(withTitle: button), cancel = a.addButton(withTitle: "취소")
         if !isDefault { first.keyEquivalent = "" }
         cancel.keyEquivalent = "\u{1b}"
@@ -122,8 +130,11 @@ struct PincoMenu: View {
         }
         Toggle("Mac에서 알림 받기", isOn: $notifier.enabled)
         Divider()
-        if ble.registered != nil {
-            Button("Galaxy 등록 해제…", action: confirmUnregister)
+        if ble.refused {
+            Button("다시 연결") { ble.retry() }
+            Button("Galaxy 다시 등록…") { confirmUnregister(thenRegister: true) }
+        } else if ble.registered != nil {
+            Button("Galaxy 등록 해제…") { confirmUnregister(thenRegister: false) }
         } else if ble.registering {
             Button("Galaxy 등록 취소") { ble.cancelRegistration() }
         } else {
@@ -133,14 +144,14 @@ struct PincoMenu: View {
         Button("Pinco 종료") { NSApp.terminate(nil) }.keyboardShortcut("q")
     }
 
-    private func confirmUnregister() {
+    private func confirmUnregister(thenRegister: Bool) {
         let alert = NSAlert()
-        alert.messageText = "이 Galaxy의 등록을 해제할까요?"
+        alert.messageText = thenRegister ? "기존 등록을 해제하고 다시 등록할까요?" : "이 Galaxy의 등록을 해제할까요?"
         alert.informativeText = "다시 연결하려면 Mac과 휴대폰에서 모두 등록해야 합니다."
-        alert.addButton(withTitle: "등록 해제")
+        alert.addButton(withTitle: thenRegister ? "다시 등록" : "등록 해제")
         alert.addButton(withTitle: "취소").keyEquivalent = "\u{1b}"
         NSApp.activate()
-        if alert.runModal() == .alertFirstButtonReturn { ble.unregister() }
+        if alert.runModal() == .alertFirstButtonReturn { thenRegister ? ble.reregister() : ble.unregister() }
     }
 
     private func ms(_ v: Int64?) -> String { v.map { "\($0)ms" } ?? "-" }

@@ -38,9 +38,9 @@ import org.json.JSONObject
 import org.json.JSONTokener
 import java.nio.ByteBuffer
 import java.nio.charset.CharacterCodingException
-import java.security.SecureRandom
-import java.util.Locale
+import java.util.Base64
 import java.util.UUID
+import java.util.concurrent.Executors
 
 private val SERVICE_UUID = UUID.fromString("2065DDB6-FA24-45AF-BB0C-B9E1332A36A9")
 private val TX_UUID = UUID.fromString("11544672-5378-458A-90DC-28820E78CAA1")
@@ -62,8 +62,14 @@ class PeripheralService : Service() {
     // 등록: 두 화면의 숫자를 사용자가 비교하고 양쪽에서 승인해야 이 Mac의 주소를 저장한다.
     private val owner get() = prefs.getString(OWNER, null)
     private var registerUntil = 0L                       // 등록 가능 시각(elapsedRealtime). 0이면 등록 중 아님
-    private var macConfirmed = false
-    private var finalizing = false                       // 확정 HELLO를 보내고 Mac의 수신 확인을 기다리는 중
+    private var newKey: ByteArray? = null                // 등록 중에 새로 만든 공개키
+    private var keyReady = false                         // 서명 키를 준비했는지. 그 전에는 서버를 열지 않는다
+    private var nonce: ByteArray? = null                 // Mac이 AUTH로 준 값. 구독마다 새 배열이라 구독의 구분자로도 쓴다
+    private var ready = false                            // 이 구독에서 READY를 보내기 시작했는지. 그 뒤에만 알림을 보낸다
+    private var signing = false                          // 다음 메시지를 서명하는 중
+    private val sending get() = outgoing != null || signing
+    private var number = 0L                              // 이 연결에서 서명한 메시지 수
+    private var finalizing = false                       // 확정 READY를 보내고 Mac의 수신 확인을 기다리는 중
     private val recheckBond = Runnable {
         val mac = owner ?: return@Runnable
         withPermission {
@@ -84,7 +90,7 @@ class PeripheralService : Service() {
     private var batch: SendBatch? = null
     private val queue = ArrayDeque<Outgoing>()
     private var missed = 0                               // 연결이 없거나 밀려서 보내지 못한 알림 수. 내용은 두지 않는다
-    private var reported = 0                             // 지금 보내는 HELLO에 적은 missed. 수신이 확인되면 뺀다
+    private var reported = 0                             // 지금 보내는 READY에 적은 missed. 수신이 확인되면 뺀다
     private var notifying = false                        // 지금 보내는 메시지가 NOTIFY인지
     private var stopReason: String? = null
 
@@ -169,13 +175,30 @@ class PeripheralService : Service() {
             changes.addAction(BluetoothDevice.ACTION_BOND_STATE_CHANGED)
             registerReceiver(bluetoothState, changes, RECEIVER_EXPORTED)
             observingBluetooth = true
-            openServer()
+            prepareKey()
         }
         return START_NOT_STICKY
     }
 
+    /** Keystore 작업은 오래 걸릴 수 있어 주 스레드에서 하지 않는다. */
+    private fun prepareKey() {
+        val registering = owner == null
+        worker.execute {
+            val result = runCatching { if (registering) SigningKey.create() else ByteArray(0).takeIf { SigningKey.exists } }
+            main.post {
+                if (active !== this || stopReason != null) return@post
+                val key = result.getOrElse {
+                    return@post fail("이 휴대폰을 확인할 키를 준비하지 못했습니다. 다시 시도하세요.")
+                } ?: return@post unregister("이 휴대폰을 확인할 키가 없습니다. Mac을 다시 등록하세요.")
+                if (registering) newKey = key
+                keyReady = true
+                withPermission { openServer() }
+            }
+        }
+    }
+
     private fun openServer() {
-        if (server != null) return
+        if (server != null || !keyReady) return
         val adapter = manager.adapter
         if (adapter == null) return fail("이 기기에서 Bluetooth를 사용할 수 없습니다.")
         if (!adapter.isEnabled) return PocStatus.update("Bluetooth를 켜 주세요.")
@@ -236,16 +259,16 @@ class PeripheralService : Service() {
     }
 
     /**
-     * 양쪽 승인이 모두 끝나면 숫자 없는 HELLO로 Mac에 알린다. 저장은 Mac이 받은 것을 확인한 뒤에 한다.
-     * 그 사이 끊기면 저장하지 않으므로, Mac만 등록된 경우에도 다음 등록 때 code를 보고 스스로 지운다.
+     * 양쪽 승인이 모두 끝나면 서명한 READY를 보낸다. Mac은 서명을 확인한 뒤 저장한다. 이쪽 저장은 Mac이 받은 것을 확인한 뒤에 한다.
+     * 그 사이 끊기면 저장하지 않으므로, Mac만 등록된 경우에도 새 키로 다시 등록할 수 있다.
      */
     private fun finishRegistration() {
         val gatt = server ?: return
         val device = peer ?: return
-        if (PocStatus.code == null || !PocStatus.confirmed || !macConfirmed || finalizing || closingPeer || outgoing != null) return
+        if (PocStatus.code == null || !PocStatus.confirmed || nonce == null || finalizing || closingPeer || sending) return
         if (!mayRegister(device)) return fail(REGISTER_FAILED)
         finalizing = true
-        sendMessage(gatt, device, message("HELLO").put("app", APP_VERSION))
+        sendReady(gatt, device)
     }
 
     private fun mayRegister(device: BluetoothDevice) =
@@ -260,15 +283,42 @@ class PeripheralService : Service() {
         }
         main.removeCallbacks(expireRegistration)
         registerUntil = 0
-        clearCode()
+        finalizing = false
+        ready = true
+        PocStatus.confirmed = false
+        PocStatus.code = null
+        showConnected(device)
+    }
+
+    private fun showConnected(device: BluetoothDevice) {
         PocStatus.update("Mac과 연결됨")
+        PocStatus.note("ATT MTU ${linkMtus[device] ?: 23}")
+    }
+
+    /** AUTH를 받았고 앞 메시지(HELLO)의 전송도 끝났을 때 한 번만 서명 세션을 시작한다. 둘 중 늦은 쪽이 부른다. */
+    private fun startSession(gatt: BluetoothGattServer, device: BluetoothDevice) {
+        if (nonce == null || ready || sending || closingPeer) return
+        if (owner == null) return finishRegistration()
+        ready = true
+        showConnected(device)
+        sendReady(gatt, device)
+    }
+
+    private fun sendReady(gatt: BluetoothGattServer, device: BluetoothDevice) {
+        val ready = message("READY")
+        if (missed > 0) ready.put("missed", missed)
+        reported = missed
+        sendMessage(gatt, device, ready)
     }
 
     private fun waitingText() =
         if (owner == null) "Mac의 메뉴 막대에서 Pinco를 열고 Galaxy 등록을 선택하세요." else "Mac 연결 대기 중"
 
     private fun clearCode() {
-        macConfirmed = false
+        nonce = null
+        number = 0
+        ready = false
+        signing = false
         finalizing = false
         PocStatus.confirmed = false
         PocStatus.code = null
@@ -420,7 +470,7 @@ class PeripheralService : Service() {
                 PocStatus.note("등록하지 않은 기기의 연결을 거절함")
                 return@dispatch
             }
-            if (valid && enable && peer == device && (outgoing != null || batch != null)) {
+            if (valid && enable && peer == device && (sending || batch != null)) {
                 gatt.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, 0, null)
                 disconnect(gatt, device, "전송 중 새 CCCD 구독 요청")
                 return@dispatch
@@ -440,24 +490,20 @@ class PeripheralService : Service() {
                 // 다시 등록한 링크에서는 macOS가 다음 Service Changed를 버릴 수 있어 새 연결을 요청한다.
                 if (refreshedLink == device) hello.put("relink", true)
                 else if (owner == null) {
-                    val code = "%06d".format(Locale.ROOT, SecureRandom().nextInt(1_000_000))
-                    hello.put("code", code)
-                    PocStatus.code = code
-                } else if (missed > 0) {
-                    hello.put("missed", missed)
-                    reported = missed
+                    val key = newKey ?: return@dispatch fail(REGISTER_FAILED)
+                    hello.put("key", Base64.getEncoder().encodeToString(key))
+                    PocStatus.code = SigningKey.fingerprint(key)
                 }
                 PocStatus.update(
                     when {
-                        owner != null -> "Mac과 연결됨"
                         PocStatus.code != null -> "두 화면의 숫자를 확인하세요."
-                        else -> waitingText()
+                        owner == null -> waitingText()
+                        else -> "Mac 확인 중"
                     },
                 )
-                PocStatus.note("ATT MTU ${linkMtus[device] ?: 23}")
                 sendMessage(gatt, device, hello)
             } else if (disable && peer == device) {
-                if (outgoing != null || batch != null) {
+                if (sending || batch != null) {
                     disconnect(gatt, device, "전송 중 구독 해제")
                 } else {
                     // The OS can keep the BLE link alive after the Mac app unsubscribes.
@@ -481,16 +527,17 @@ class PeripheralService : Service() {
                 gatt.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
                 return@dispatch
             }
-            var confirm = false
+            var auth: ByteArray? = null
             val request = try {
                 acceptFrame(value)?.let(::parseMessage)?.let { json ->
-                    // 등록 확인 중에는 CONFIRM만, 등록된 뒤에는 SEND만 받는다.
-                    if (PocStatus.code != null) {
-                        require(json.opt("t") == "CONFIRM")
-                        confirm = true
+                    // AUTH는 구독마다 한 번, SEND는 READY를 보내기 시작한 뒤에만 받는다.
+                    if (json.opt("t") == "AUTH") {
+                        require(nonce == null && refreshedLink != device && (owner != null || PocStatus.code != null))
+                        auth = Base64.getDecoder().decode(json.opt("nonce") as? String ?: "")
+                        require(auth?.size == 32)
                         null
                     } else {
-                        require(owner != null)
+                        require(ready || finalizing)
                         parseSend(json)
                     }
                 }
@@ -499,14 +546,15 @@ class PeripheralService : Service() {
                 gatt.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
                 return@dispatch
             }
-            if (request != null && (batch != null || outgoing != null)) {
+            // 다른 메시지를 보내는 중이면 한 건은 기다렸다가 sendNext가 시작한다.
+            if (request != null && batch != null) {
                 gatt.sendResponse(device, requestId, BluetoothGatt.GATT_FAILURE, offset, null)
                 return@dispatch
             }
             val acknowledged = gatt.sendResponse(device, requestId, BluetoothGatt.GATT_SUCCESS, 0, null)
-            if (confirm && acknowledged) {
-                macConfirmed = true
-                finishRegistration()
+            if (auth != null && acknowledged) {
+                nonce = auth
+                startSession(gatt, device)
             }
             if (request != null && acknowledged) {
                 batch = request
@@ -531,7 +579,7 @@ class PeripheralService : Service() {
                 missed -= reported
                 reported = 0
                 notifying = false
-                if (finalizing) saveRegistration(device) else finishRegistration()
+                if (finalizing) saveRegistration(device) else startSession(gatt, device)
                 sendNext(gatt, device)
             }
         }
@@ -609,7 +657,7 @@ class PeripheralService : Service() {
         if (owner == null) return
         val gatt = server
         val device = peer
-        if (gatt == null || device == null || closingPeer || refreshedLink == device || queue.size == MAX_QUEUE) {
+        if (gatt == null || device == null || closingPeer || !ready || queue.size == MAX_QUEUE) {
             missed++
             return
         }
@@ -618,7 +666,7 @@ class PeripheralService : Service() {
     }
 
     private fun sendNext(gatt: BluetoothGattServer, device: BluetoothDevice) {
-        if (outgoing != null || closingPeer || PocStatus.code != null) return
+        if (sending || closingPeer || !ready) return
         // 기다리는 사이 선택을 해제한 앱의 알림은 보내지 않는다.
         val chosen = if (queue.isEmpty()) emptySet() else NotificationRelay.chosen(this)
         queue.removeAll { it.source !in chosen }
@@ -633,7 +681,7 @@ class PeripheralService : Service() {
             .put("app", cut(n.app, 60)).put("title", cut(n.title, 120))
         var body = cut(n.body, MAX_MESSAGE_SIZE)
         while (true) {
-            val excess = json.put("body", body).toString().toByteArray(Charsets.UTF_8).size - MAX_MESSAGE_SIZE
+            val excess = json.put("body", body).toString().toByteArray(Charsets.UTF_8).size - MAX_JSON
             if (excess <= 0) return json
             // 글자당 최대 6바이트(JSON escape)이므로 넘친 만큼을 여러 번에 나눠 줄인다.
             body = cut(body, body.length - excess / 6 - 1)
@@ -658,7 +706,28 @@ class PeripheralService : Service() {
     }
 
     private fun sendMessage(gatt: BluetoothGattServer, device: BluetoothDevice, json: JSONObject) {
-        val data = json.toString().toByteArray(Charsets.UTF_8)
+        val session = nonce
+        if (session == null) {
+            check(json.opt("t") == "HELLO")  // 서명 없이 나갈 수 있는 메시지는 HELLO뿐이다
+            return transmit(gatt, device, json.toString().toByteArray(Charsets.UTF_8))
+        }
+        val data = json.put("n", ++number).toString().toByteArray(Charsets.UTF_8)
+        signing = true
+        worker.execute {
+            val sealed = runCatching { SigningKey.seal(session, data) }
+            main.post {
+                // 서명하는 사이 끊기거나 새로 구독했으면 버린다.
+                if (server !== gatt || nonce !== session || peer != device || closingPeer) return@post
+                signing = false
+                withPermission {
+                    sealed.onSuccess { transmit(gatt, device, it) }
+                        .onFailure { disconnect(gatt, device, "메시지 서명 실패") }
+                }
+            }
+        }
+    }
+
+    private fun transmit(gatt: BluetoothGattServer, device: BluetoothDevice, data: ByteArray) {
         val valueSize = valueSize(device)
         if (data.size > MAX_MESSAGE_SIZE || valueSize <= HEADER_SIZE) {
             disconnect(gatt, device, "프레임 길이 초과")
@@ -759,6 +828,8 @@ class PeripheralService : Service() {
         main.removeCallbacks(recheckBond)
         if (observingBluetooth) unregisterReceiver(bluetoothState)
         closeServer()
+        // 끝내지 못한 등록이나 해제한 등록의 키는 남기지 않는다. 작업 줄이 하나라 다음 등록의 키 생성보다 먼저 끝난다.
+        if (owner == null) worker.execute { runCatching { SigningKey.delete() } }
         stopForeground(STOP_FOREGROUND_REMOVE)
         PocStatus.running = false
         active = null
@@ -780,7 +851,9 @@ class PeripheralService : Service() {
         /** 실행 중인 서비스. 알림 리스너와 같은 프로세스의 주 스레드에서만 쓴다. */
         internal var active: PeripheralService? = null
             private set
+        private val worker = Executors.newSingleThreadExecutor()  // Keystore 전용. 일이 없으면 깨어나지 않는다
         private const val MAX_QUEUE = 20
+        private const val MAX_JSON = MAX_MESSAGE_SIZE - 120  // 서명(2+72바이트)과 번호 필드 자리
         private const val BOOST_MS = 30_000
         private const val LAST_MAC = "last_mac"
         private var nextId = 0

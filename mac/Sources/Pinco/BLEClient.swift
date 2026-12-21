@@ -13,6 +13,7 @@ final class BLEClient: NSObject, ObservableObject {
         case waiting = "잠시 후 다시 연결", connected = "연결됨"
         case unregistered = "Galaxy 등록 필요", confirming = "등록 확인 중"
         case ownedElsewhere = "Galaxy에 이미 등록된 Mac이 있음"
+        case refused = "Galaxy의 등록 정보가 다름"
     }
 
     static let service = CBUUID(string: "2065DDB6-FA24-45AF-BB0C-B9E1332A36A9")
@@ -30,14 +31,21 @@ final class BLEClient: NSObject, ObservableObject {
     var onUnregister: (() -> Void)?
     var onRegisterFailed: ((_ owned: Bool) -> Void)?   // owned: Galaxy에 이미 등록된 Mac이 있다
 
-    /// 등록한 Galaxy. CoreBluetooth가 이 Mac에서 붙인 식별자이며, 이 기기에만 연결한다.
-    /// 상대가 진짜인지 증명하지는 않으므로 실제 본문을 받기 전에 별도 인증이 필요하다.
-    @Published private(set) var registered = UserDefaults.standard.string(forKey: "galaxy").flatMap(UUID.init)
+    /// 등록한 Galaxy. id는 CoreBluetooth가 이 Mac에서 붙인 식별자로 연결할 기기를 고르는 데만 쓰고,
+    /// 상대가 진짜인지는 등록 때 사용자가 확인한 공개키로 검증한다.
+    struct Galaxy { let id: UUID, key: Data }
+    @Published private(set) var registered: Galaxy? = {
+        guard let id = UserDefaults.standard.string(forKey: "galaxy").flatMap(UUID.init),
+              let key = UserDefaults.standard.data(forKey: "galaxyKey"), GalaxyKey.isValid(key) else { return nil }
+        return Galaxy(id: id, key: key)
+    }()
+    @Published private(set) var refused = false    // Galaxy가 거절해 사용자의 선택을 기다리는 중. 등록은 지우지 않는다
+    private var verifier: Verifier?                // 이 연결에서 AUTH를 보낸 뒤부터 있다. 있으면 서명 메시지만 받는다
+    private var offeredKey: Data?                  // 등록 확인 중인 Galaxy의 공개키
     @Published private(set) var registering = false
     private var registerTimer: Timer?
     private var registerUntil = Date.distantPast
     private var idleState: State = .unregistered   // 등록이 없을 때 보여 줄 상태
-    private var macConfirmed = false               // 이 Mac에서 등록을 승인하고 Galaxy의 확정을 기다리는 중
 
     private var central: CBCentralManager!
     private var target: CBPeripheral?
@@ -77,15 +85,39 @@ final class BLEClient: NSObject, ObservableObject {
     func cancelRegistration(_ reason: String = "등록 취소") { endRegistration(.unregistered, reason) }
 
     func confirmRegistration() {
-        guard state == .confirming, !macConfirmed, Date() < registerUntil else { return }
-        macConfirmed = true
+        guard state == .confirming, verifier == nil, let key = offeredKey, Date() < registerUntil else { return }
         note("Galaxy에서도 등록을 누르세요.")
-        send(["v": 1, "t": "CONFIRM", "ts": epochMs()])
+        authenticate(key)
+    }
+
+    /// 이 연결에서만 쓰는 nonce를 보낸다. 이제부터는 이 키로 서명한 메시지만 받는다.
+    private func authenticate(_ key: Data) {
+        guard let v = Verifier(spki: key) else { return reconnectLater("Galaxy 확인 키가 잘못됨") }
+        verifier = v
+        send(["v": 1, "t": "AUTH", "ts": epochMs(), "nonce": v.nonce.base64EncodedString()])
+    }
+
+    /// 확인되지 않은 신호이므로 등록을 지우지 않고 연결만 멈춘다.
+    private func refuse(_ reason: String) {
+        refused = true
+        restart(reason)
+    }
+
+    func retry() {
+        refused = false
+        restart("다시 연결")
+    }
+
+    func reregister() {
+        unregister("다시 등록")
+        register()
     }
 
     func unregister(_ reason: String = "등록 해제") {
         registered = nil
+        refused = false
         UserDefaults.standard.removeObject(forKey: "galaxy")
+        UserDefaults.standard.removeObject(forKey: "galaxyKey")
         onUnregister?()
         endRegistration(.unregistered, reason)
     }
@@ -115,7 +147,7 @@ final class BLEClient: NSObject, ObservableObject {
     }
 
     private func allowed(_ p: CBPeripheral) -> Bool {
-        registered.map { $0 == p.identifier } ?? registering
+        registered.map { $0.id == p.identifier } ?? registering
     }
 
     // MARK: 연결 흐름
@@ -123,6 +155,7 @@ final class BLEClient: NSObject, ObservableObject {
     private func scan() {
         guard central.state == .poweredOn else { return }
         guard registered != nil || registering else { state = idleState; return }
+        guard !refused else { state = .refused; return }
         // 앱이 꺼진 뒤에도 macOS가 링크를 20초 넘게 유지할 수 있다. 그동안 Galaxy는 발견 신호를 보내지
         // 않을 수 있으므로, 이미 연결된 기기가 있으면 스캔 없이 바로 쓴다.
         // 다른 앱이 잡은 링크도 목록에 남으므로, 재사용이 실패한 다음에는 반드시 실제 스캔을 한다.
@@ -183,7 +216,8 @@ final class BLEClient: NSObject, ObservableObject {
         tx = nil; rx = nil
         reassembler.reset()
         endBatch()
-        macConfirmed = false
+        verifier = nil
+        offeredKey = nil
         onCode?(nil)
     }
 
@@ -247,43 +281,57 @@ final class BLEClient: NSObject, ObservableObject {
     // MARK: 수신
 
     private func handle(_ data: Data) {
-        switch (state, Inbound(data)) {
-        case (.handshaking, .hello(let app, let relink, let code, let missed)):
+        // AUTH를 보낸 뒤에는 서명 없는 메시지로 돌아가는 길이 없다.
+        if verifier != nil {
+            guard let message = verifier?.open(data) else { return reconnectLater("등록한 Galaxy의 메시지가 아님") }
+            return handleVerified(message)
+        }
+        guard state == .handshaking, case .hello(_, let relink, let key) = Inbound(data) else {
+            return reconnectLater("잘못된 첫 메시지")
+        }
+        if relink {
             timer?.invalidate()
-            if relink {
-                reusedLink = true  // 정리 중인 옛 링크를 다시 쓰지 않고 반드시 스캔한다
-                // 즉시 재연결은 한 번만. 요청이 반복되면 간격을 늘려 쉬지 않고 재연결하는 것을 막는다.
-                if relinked { return reconnectLater("새 연결 요청 반복") }
-                relinked = true
-                return close("서비스 위치 변경 확인 → 새로 연결", scanAfter: 0)
+            reusedLink = true  // 정리 중인 옛 링크를 다시 쓰지 않고 반드시 스캔한다
+            // 즉시 재연결은 한 번만. 요청이 반복되면 간격을 늘려 쉬지 않고 재연결하는 것을 막는다.
+            if relinked { return reconnectLater("새 연결 요청 반복") }
+            relinked = true
+            return close("서비스 위치 변경 확인 → 새로 연결", scanAfter: 0)
+        }
+        switch (registered, key) {
+        case (let galaxy?, nil):
+            authenticate(galaxy.key)  // 연결 때 건 30초 기한은 첫 서명 메시지까지 유지한다
+        case (_?, _?):
+            refuse("Galaxy가 새 등록을 요구함")
+        case (nil, let key?):
+            timer?.invalidate()
+            offeredKey = key
+            state = .confirming
+            onCode?(GalaxyKey.fingerprint(key))
+        case (nil, nil):
+            failRegistration(.ownedElsewhere, "Galaxy에 기존 등록이 있음")
+        }
+    }
+
+    private func handleVerified(_ message: Inbound) {
+        switch (state, message) {
+        case (.handshaking, .ready(let missed)), (.confirming, .ready(let missed)):
+            if state == .confirming {
+                guard let p = target, let key = offeredKey else { return }
+                guard Date() < registerUntil else { return failRegistration(.unregistered, "등록 시간이 지남") }
+                registered = Galaxy(id: p.identifier, key: key)
+                UserDefaults.standard.set(p.identifier.uuidString, forKey: "galaxy")
+                UserDefaults.standard.set(key, forKey: "galaxyKey")
+                registerTimer?.invalidate()
+                registering = false
+                offeredKey = nil
             }
+            timer?.invalidate()
             retryDelay = 2
             reusedLink = false
             relinked = false
-            if registered == nil {
-                // 숫자가 없으면 Galaxy가 이미 다른 등록을 갖고 있어 두 화면을 비교할 수 없다.
-                guard let code else { return failRegistration(.ownedElsewhere, "Galaxy에 기존 등록이 있음") }
-                state = .confirming
-                onCode?(code)
-                return
-            }
-            // 등록한 Galaxy가 다시 등록을 요구하면 저쪽 등록이 지워진 것이다.
-            if code != nil { return unregister("Galaxy에서 등록이 해제됨") }
             self.missed = missed
             state = .connected
-            note("연결됨 (Galaxy \(app))")
-        case (.handshaking, _):
-            reconnectLater("잘못된 첫 메시지")
-        case (.confirming, .hello(let app, false, nil, _)) where macConfirmed:
-            guard let p = target else { return }
-            guard Date() < registerUntil else { return failRegistration(.unregistered, "등록 시간이 지남") }
-            registered = p.identifier
-            UserDefaults.standard.set(p.identifier.uuidString, forKey: "galaxy")
-            registerTimer?.invalidate()
-            registering = false
-            macConfirmed = false
-            state = .connected
-            note("등록 완료 (Galaxy \(app))")
+            note("연결됨 (등록한 Galaxy 확인)")
         case (.connected, .notify(let app, let title, let body)):
             onNotify?(app, title, body)
         case (.connected, .dummy(let seq, let ts, let body)):
@@ -294,7 +342,7 @@ final class BLEClient: NSObject, ObservableObject {
             }
             onDummy?(seq, body)
         default:
-            note("잘못된 메시지 폐기")
+            reconnectLater("순서가 맞지 않는 메시지")
         }
     }
 
@@ -365,8 +413,9 @@ extension BLEClient: CBPeripheralDelegate {
     /// Pinco GATT 서비스 변경. Galaxy 앱이 재시작돼도 무선 링크가 남으면 끊김 콜백이 오지 않으므로 여기서 다시 연결한다.
     func peripheral(_ p: CBPeripheral, didModifyServices invalidated: [CBService]) {
         guard p === target, invalidated.contains(where: { $0.uuid == Self.service }) else { return }
-        if state == .handshaking, !rediscovered, discovering != nil || tx != nil {
+        if state == .handshaking, verifier == nil, !rediscovered, discovering != nil || tx != nil {
             // 옛 handle로 진행하던 중이다. 끊지 않고 같은 연결에서 새 handle을 읽는다. 30초 기한은 그대로 둔다.
+            // AUTH를 보낸 뒤에는 서명 없는 HELLO를 다시 받지 않도록 아래에서 다시 연결한다.
             // 서비스 탐색이 이미 진행 중이면 응답을 구분할 수 없으므로 겹치지 않게 아래에서 다시 연결한다.
             rediscovered = true
             discovering = nil
@@ -399,7 +448,7 @@ extension BLEClient: CBPeripheralDelegate {
         if let error {
             // Galaxy가 등록하지 않은 Mac으로 거절했다. 반복해서 연결하지 않고 사용자를 기다린다.
             if (error as? CBATTError)?.code == .insufficientAuthorization {
-                if registered != nil { return unregister("Galaxy에서 등록이 해제됨") }
+                if registered != nil { return refuse("Galaxy가 등록하지 않은 Mac으로 거절함") }
                 return failRegistration(.ownedElsewhere, "Galaxy에 기존 등록이 있음")
             }
             return reconnectLater("구독 거절: \(error.localizedDescription)")

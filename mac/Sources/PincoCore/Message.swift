@@ -3,9 +3,10 @@ import Foundation
 /// Galaxy→Mac 메시지. 필수 필드가 하나라도 없거나 형식·범위가 틀리면 nil.
 public enum Inbound: Equatable {
     /// relink: Galaxy가 이 링크에서 서비스를 다시 등록했으니 연결을 한 번 새로 맺어 달라는 요청.
-    /// code: Galaxy가 등록 중일 때 두 화면에서 비교할 6자리 숫자. 등록이 끝난 상대에게는 없다.
-    /// missed: 연결이 없거나 밀려서 Galaxy가 보내지 못한 알림 수. 내용은 오지 않는다.
-    case hello(app: String, relink: Bool, code: String?, missed: Int = 0)
+    /// key: Galaxy가 등록 중일 때 보내는 공개키(SPKI DER). HELLO는 서명이 없으므로 이것만으로 상대를 믿지 않는다.
+    case hello(app: String, relink: Bool, key: Data?)
+    /// 상대 확인이 끝났다는 첫 서명 메시지. missed: 연결이 없거나 밀려서 Galaxy가 보내지 못한 알림 수. 내용은 오지 않는다.
+    case ready(missed: Int)
     case notify(app: String, title: String, body: String)
     case dummy(seq: Int64, ts: Int64, body: String)
 
@@ -26,18 +27,19 @@ public enum Inbound: Equatable {
                 guard CFGetTypeID(value as CFTypeRef) == CFBooleanGetTypeID(), let flag = value as? Bool else { return nil }
                 relink = flag
             }
-            var code: String?
-            if let value = obj["code"] {
-                guard let digits = value as? String, digits.utf8.count == 6,
-                      digits.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
-                code = digits
+            var key: Data?
+            if let value = obj["key"] {
+                guard let text = value as? String, let spki = Data(base64Encoded: text), GalaxyKey.isValid(spki) else { return nil }
+                key = spki
             }
+            self = .hello(app: app, relink: relink, key: key)
+        case "READY":
             var missed = 0
             if let value = obj["missed"] {
                 guard let n = integer(value), (1...Int64(Int32.max)).contains(n) else { return nil }
                 missed = Int(n)
             }
-            self = .hello(app: app, relink: relink, code: code, missed: missed)
+            self = .ready(missed: missed)
         case "NOTIFY":
             guard let app = obj["app"] as? String, !app.isEmpty,
                   let title = obj["title"] as? String, let body = obj["body"] as? String else { return nil }
@@ -48,6 +50,11 @@ public enum Inbound: Equatable {
         default:
             return nil
         }
+    }
+
+    /// 서명 메시지의 번호 `n`. 연결마다 1부터 늘어난다.
+    static func number(_ data: Data) -> Int64? {
+        integer((try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["n"])
     }
 }
 

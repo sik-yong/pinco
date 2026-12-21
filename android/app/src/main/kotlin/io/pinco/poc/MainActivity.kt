@@ -187,14 +187,24 @@ class MainActivity : Activity() {
         if (code == null) return
         dialogCode = code
         dialog = AlertDialog.Builder(this)
-            .setTitle("Mac의 숫자가 ${code.take(3)} ${code.drop(3)}인가요?")
-            .setMessage("두 화면의 숫자가 같을 때만 등록하세요.")
+            .setTitle("Mac에도 같은 숫자가 보이나요?")
+            .setMessage("숫자가 모두 같을 때만 등록하세요.")
+            .setView(digits(code))
             .setPositiveButton("등록") { _, _ ->
                 startService(service(PeripheralService.ACTION_CONFIRM).putExtra(PeripheralService.EXTRA_CODE, code))
             }
             .setNegativeButton("취소") { _, _ -> stopService(service()) }
             .setCancelable(false)
             .show()
+    }
+
+    private fun digits(code: String) = bodyText(
+        code.chunked(5).chunked(3).joinToString("\n") { it.joinToString("  ") },
+    ).apply {
+        textSize = 20f
+        typeface = Typeface.create(Typeface.MONOSPACE, Typeface.BOLD)
+        setPadding(dp(24), dp(16), dp(24), 0)
+        contentDescription = code.chunked(5).joinToString(", ") { it.toList().joinToString(" ") }
     }
 
     private fun closeDialog() {

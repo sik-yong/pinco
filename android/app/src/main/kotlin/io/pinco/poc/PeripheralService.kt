@@ -164,7 +164,13 @@ class PeripheralService : Service() {
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
             PocStatus.running = true
             active = this
-            NotificationListenerService.requestRebind(NotificationRelay.component(this))
+            // 연결이 꺼진 동안 시스템이 리스너를 다시 붙이면 "꺼짐" 표시가 남은 채 붙어 있어 알림을 받지 못하고,
+            // rebind도 "이미 연결됨"이라 무시된다. 풀기는 켜짐 상태에서만 실제로 동작하므로 켜고, 풀고, 다시 붙인다.
+            NotificationRelay.component(this).let {
+                NotificationListenerService.requestRebind(it)
+                NotificationListenerService.requestUnbind(it)
+                NotificationListenerService.requestRebind(it)
+            }
             PocStatus.update("연결 준비 중")
             if (owner == null) {
                 registerUntil = SystemClock.elapsedRealtime() + REGISTER_MS

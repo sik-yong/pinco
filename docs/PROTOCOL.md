@@ -50,7 +50,7 @@ offset 8  ...  payload   메시지 UTF-8 바이트의 index번째 조각
 |---|---|---|---|
 | `DUMMY` | Galaxy→Mac | `seq`(int), `body`(string) | 더미 알림. `seq`는 앱 프로세스 시작 후 1부터 계속 증가한다. Mac은 수신 시각과 `ts` 차이(기기 간 시계 차 포함), seq 누락·중복을 기록한다. |
 | `SEND` | Mac→Galaxy | `n`(int, 1~200), `size`(int, body 바이트 목표, 0~3500), `text`(`"ascii"`\|`"ko"`\|`"emoji"`) | PoC 자동 시험용. Galaxy가 DUMMY를 n개 연속 전송한다. body는 완전한 코드포인트(ascii 1B, 한글 3B, emoji 4B)를 반복해 `size` 이하 최대 길이로 만든다. |
-| `NOTIFY` | Galaxy→Mac | `app`(string, 비어 있지 않음), `title`(string), `body`(string) | 사용자가 고른 앱의 새 알림. `ts`는 게시 시각이다. 길이 상한을 넘으면 `body` 끝을 자르고 `…`을 붙인다. 실제 제목과 본문을 보낸다(2026-12-21 사용자 결정, 미등록 기기 거절 실기기 시험은 미완료). |
+| `NOTIFY` | Galaxy→Mac | `app`(string, 비어 있지 않음), `title`(string), `body`(string) | 사용자가 고른 앱의 새 알림. `ts`는 게시 시각이다. 길이 상한을 넘으면 `body` 끝을 자르고 `…`을 붙인다. 실제 제목과 본문을 보낸다(2026-12-21 사용자 결정, 같은 날 미등록 기기 거절 실기기 시험 통과). |
 | `AUTH` | Mac→Galaxy | `nonce`(base64, 32바이트 난수) | HELLO를 받은 뒤 구독마다 한 번. 등록 중에는 사용자가 Mac에서 승인했다는 뜻이기도 하다. |
 | `READY` | Galaxy→Mac | `missed`(int, 1 이상, 선택) | AUTH 뒤 첫 서명 메시지. Mac은 이 서명을 확인해야 "연결됨"으로 표시한다. `missed`는 연결이 없거나 대기열(20건)이 차서 보내지 못한 알림 수이며, 그 알림은 보관하거나 다시 보내지 않는다. |
 | `HELLO` | Galaxy→Mac | `app`(string, 버전), `relink`(bool, 선택), `key`(base64 SPKI DER, 선택) | 구독 직후 1회, 서명 없음. `key`가 있으면 Galaxy가 등록 중이다. `relink`가 true면 Galaxy가 이 링크에서 서비스를 다시 등록한 것이므로, Mac은 연결을 끊고 바로 한 번 새로 맺는다. 다음 HELLO도 true면 재시도 간격을 늘린다(그 링크에서는 macOS가 다음 Service Changed를 버릴 수 있음). |

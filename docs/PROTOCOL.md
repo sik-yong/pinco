@@ -49,8 +49,9 @@ offset 8  ...  payload   메시지 UTF-8 바이트의 index번째 조각
 |---|---|---|---|
 | `DUMMY` | Galaxy→Mac | `seq`(int), `body`(string) | 더미 알림. `seq`는 앱 프로세스 시작 후 1부터 계속 증가한다. Mac은 수신 시각과 `ts` 차이(기기 간 시계 차 포함), seq 누락·중복을 기록한다. |
 | `SEND` | Mac→Galaxy | `n`(int, 1~200), `size`(int, body 바이트 목표, 0~3500), `text`(`"ascii"`\|`"ko"`\|`"emoji"`) | PoC 자동 시험용. Galaxy가 DUMMY를 n개 연속 전송한다. body는 완전한 코드포인트(ascii 1B, 한글 3B, emoji 4B)를 반복해 `size` 이하 최대 길이로 만든다. |
+| `NOTIFY` | Galaxy→Mac | `app`(string, 비어 있지 않음), `title`(string), `body`(string) | 사용자가 고른 앱의 새 알림. `ts`는 게시 시각이다. 전체가 4096바이트를 넘으면 `body` 끝을 자르고 `…`을 붙인다. 송신 기기 인증을 마칠 때까지 실제 알림은 앱 이름과 고정 문구만 보낸다. |
 | `CONFIRM` | Mac→Galaxy | — | 사용자가 Mac에서 등록을 승인했다. 등록 확인 중에만 유효하다. |
-| `HELLO` | Galaxy→Mac | `app`(string, 버전), `relink`(bool, 선택), `code`(숫자 6자리 string, 선택) | 구독 직후 1회, 등록 확정 때 1회 더. `code`가 있으면 등록 확인 중이다. Mac은 이 메시지를 받아야 "연결됨"으로 표시한다. `relink`가 true면 Galaxy가 이 링크에서 서비스를 다시 등록한 것이므로, Mac은 연결을 끊고 바로 한 번 새로 맺는다. 다음 HELLO도 true면 재시도 간격을 늘린다(그 링크에서는 macOS가 다음 Service Changed를 버릴 수 있음). |
+| `HELLO` | Galaxy→Mac | `app`(string, 버전), `relink`(bool, 선택), `code`(숫자 6자리 string, 선택), `missed`(int, 1 이상, 선택) | 구독 직후 1회, 등록 확정 때 1회 더. `code`가 있으면 등록 확인 중이다. `missed`는 연결이 없거나 대기열(20건)이 차서 보내지 못한 알림 수이며, 그 알림은 보관하거나 다시 보내지 않는다. Mac은 이 메시지를 받아야 "연결됨"으로 표시한다. `relink`가 true면 Galaxy가 이 링크에서 서비스를 다시 등록한 것이므로, Mac은 연결을 끊고 바로 한 번 새로 맺는다. 다음 HELLO도 true면 재시도 간격을 늘린다(그 링크에서는 macOS가 다음 Service Changed를 버릴 수 있음). |
 
 ### 등록
 

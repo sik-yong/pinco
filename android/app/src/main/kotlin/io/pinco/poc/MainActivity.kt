@@ -3,10 +3,13 @@ package io.pinco.poc
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.NotificationManager
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
 import android.os.Bundle
+import android.provider.Settings
+import android.service.notification.NotificationListenerService
 import android.util.Log
 import android.view.View
 import android.view.WindowInsets
@@ -23,7 +26,7 @@ internal val BLE_PERMISSIONS = arrayOf(
 
 internal object PocStatus {
     var running = false
-    var state = "테스트 중지됨"
+    var state = "꺼짐"
     var code: String? = null      // 등록 확인 숫자. 확인할 Mac이 연결된 동안만 있다
     var confirmed = false         // 이 휴대폰에서 등록을 승인했는지
     val recent = ArrayDeque<String>()
@@ -47,6 +50,8 @@ class MainActivity : Activity() {
     private lateinit var macHeading: TextView
     private lateinit var mac: TextView
     private lateinit var unregister: Button
+    private lateinit var apps: TextView
+    private lateinit var access: Button
     private var dialog: AlertDialog? = null
     private var dialogCode: String? = null
     private val prefs by lazy { getSharedPreferences("ble", MODE_PRIVATE) }
@@ -73,20 +78,33 @@ class MainActivity : Activity() {
             setTypeface(typeface, Typeface.BOLD)
             accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
         }
-        action = button {
+        action = button(style = android.R.style.Widget_Material_Button_Colored) {
             if (PocStatus.running) stopService(service()) else startSharing()
         }
+        apps = bodyText()
+        access = button {
+            startActivity(
+                Intent(Settings.ACTION_NOTIFICATION_LISTENER_DETAIL_SETTINGS).putExtra(
+                    Settings.EXTRA_NOTIFICATION_LISTENER_COMPONENT_NAME,
+                    NotificationRelay.component(this).flattenToString(),
+                ),
+            )
+        }.apply { text = "알림 접근 설정 열기" }
         macHeading = heading("등록된 Mac", 16f)
         mac = bodyText()
         // 주로 쓰는 동작이 아니므로 테두리 없는 버튼으로 구분한다.
-        unregister = button(android.R.attr.borderlessButtonStyle) { confirmUnregister() }.apply { text = "등록 해제…" }
+        unregister = button(android.R.style.Widget_Material_Button_Borderless) { confirmUnregister() }.apply { text = "등록 해제…" }
         log = bodyText()
 
-        layout.addRow(heading("Pinco BLE 테스트", 24f))
-        layout.addRow(bodyText("등록한 Mac 한 대에만 테스트 메시지를 보냅니다."), top = 8)
-        layout.addRow(heading("연결 상태", 16f), top = 24)
+        layout.addRow(heading("Pinco", 24f))
+        layout.addRow(bodyText("선택한 앱의 새 알림을 등록한 Mac으로 보냅니다. 지금은 시험 단계라 앱 이름만 보내고 내용은 보내지 않습니다."), top = 8)
+        layout.addRow(heading("Mac 연결", 16f), top = 24)
         layout.addRow(status, top = 4)
         layout.addRow(action, top = 12)
+        layout.addRow(heading("알림을 보낼 앱", 16f), top = 24)
+        layout.addRow(apps, top = 4)
+        layout.addRow(access, top = 12)
+        layout.addRow(button { startActivity(Intent(this, AppsActivity::class.java)) }.apply { text = "앱 선택" }, top = 12)
         layout.addRow(macHeading, top = 24)
         layout.addRow(mac, top = 4)
         layout.addRow(unregister, top = 12)
@@ -96,7 +114,7 @@ class MainActivity : Activity() {
         setContentView(screen)
     }
 
-    private fun button(style: Int = android.R.attr.buttonStyle, onClick: () -> Unit) = Button(this, null, style).apply {
+    private fun button(style: Int = android.R.style.Widget_Material_Button, onClick: () -> Unit) = Button(this, null, 0, style).apply {
         isAllCaps = false
         minHeight = dp(48)
         minWidth = dp(48)
@@ -128,6 +146,8 @@ class MainActivity : Activity() {
     override fun onStart() {
         super.onStart()
         PocStatus.onChange = renderStatus
+        // 연결을 켠 뒤에 설정에서 알림 접근을 허용하고 돌아온 경우.
+        if (PocStatus.running) NotificationListenerService.requestRebind(NotificationRelay.component(this))
         render()
     }
 
@@ -141,13 +161,22 @@ class MainActivity : Activity() {
         if (status.text.toString() != PocStatus.state) status.text = PocStatus.state
         val label = when {
             !registered -> if (PocStatus.running) "등록 취소" else "Mac 등록"
-            PocStatus.running -> "테스트 중지"
-            else -> "테스트 시작"
+            PocStatus.running -> "연결 끄기"
+            else -> "연결 켜기"
         }
         if (action.text.toString() != label) action.text = label
         mac.text = prefs.getString(PeripheralService.OWNER_NAME, null) ?: ""
         for (view in listOf(macHeading, mac, unregister)) view.visibility = if (registered) View.VISIBLE else View.GONE
         renderCode()
+        val count = NotificationRelay.chosen(this).size
+        val granted = getSystemService(NotificationManager::class.java)
+            .isNotificationListenerAccessGranted(NotificationRelay.component(this))
+        apps.text = when {
+            count == 0 -> "선택한 앱이 없습니다. Mac에서 알림을 볼 앱을 고르세요."
+            granted -> "앱 ${count}개를 선택했습니다."
+            else -> "앱 ${count}개를 선택했습니다. 알림을 읽으려면 설정에서 Pinco의 알림 접근을 켜세요."
+        }
+        access.visibility = if (count > 0 && !granted) View.VISIBLE else View.GONE
         log.text = if (PocStatus.recent.isEmpty()) "아직 기록이 없습니다." else PocStatus.recent.joinToString("\n")
     }
 

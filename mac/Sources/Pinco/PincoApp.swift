@@ -25,7 +25,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         ble.onCode = { [weak self] in self?.showCode($0) }
         ble.onRegisterFailed = { [weak self] in self?.showFailure(owned: $0) }
         ble.onUnregister = { [notifier] in notifier.clear() }
-        ble.onDummy = { [notifier] seq, body in notifier.post(seq: seq, body: body) }
+        ble.onDummy = { [notifier] seq, body in notifier.post(title: "테스트 메시지 \(seq)", body: body) }
+        ble.onNotify = { [notifier] in notifier.post(app: $0, title: $1, body: $2) }
     }
 
     // MARK: 등록 창
@@ -98,6 +99,7 @@ struct PincoMenu: View {
 
     var body: some View {
         Text(ble.state.rawValue)
+        if ble.missed > 0 { Text("받지 못한 알림 \(ble.missed)개 · 휴대폰에서 확인") }
         if let b = ble.batch {
             Text(b.finished ? "수신 \(b.received)/\(b.expected) · 누락 \(b.missing) · 중복 \(b.duplicates)"
                             : "수신 중 \(b.received)/\(b.expected) · 대기 \(b.missing)")
@@ -118,7 +120,7 @@ struct PincoMenu: View {
             if ble.log.isEmpty { Text("기록 없음") }
             ForEach(Array(ble.log.enumerated()), id: \.offset) { Text($0.element) }
         }
-        Toggle("Mac 알림 보기", isOn: $notifier.enabled)
+        Toggle("Mac에서 알림 받기", isOn: $notifier.enabled)
         Divider()
         if ble.registered != nil {
             Button("Galaxy 등록 해제…", action: confirmUnregister)
@@ -147,8 +149,9 @@ struct PincoMenu: View {
 /// A안: 알림에는 제목만. 본문은 메모리에만 두고 클릭하면 작은 창에 보여 준다.
 /// ponytail: PoC라 보관 정책(열람 5분/미열람 1시간/20건)은 미적용, MVP에서 추가.
 final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
-    @Published var enabled = false {
+    @Published var enabled = UserDefaults.standard.bool(forKey: "notify") {
         didSet {
+            UserDefaults.standard.set(enabled, forKey: "notify")
             guard enabled else { return }
             UNUserNotificationCenter.current().requestAuthorization(options: [.alert]) { ok, _ in
                 if !ok { DispatchQueue.main.async { self.enabled = false } }
@@ -159,14 +162,15 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
     private var order: [String] = []  // 오래된 순
     private var window: NSWindow?
 
-    func post(seq: Int64, body: String) {
+    func post(app: String = "", title: String, body: String) {
         guard enabled else { return }
-        let id = UUID().uuidString  // seq는 Galaxy 재시작 시 1로 돌아가므로 알림 ID로 쓰지 않는다
+        let id = UUID().uuidString
         if bodies.updateValue(body, forKey: id) == nil { order.append(id) }
         if order.count > 20 { bodies.removeValue(forKey: order.removeFirst()) }
         let c = UNMutableNotificationContent()
-        // HIG notifications.md: 앱 이름은 넣지 않고(시스템이 아이콘 표시), 확정안대로 본문 칸은 비운다.
-        c.title = "테스트 메시지 \(seq)"
+        // HIG notifications.md: Pinco 이름은 넣지 않는다(시스템이 아이콘 표시). 확정안대로 본문 칸은 비운다.
+        c.title = title.isEmpty ? app : title
+        c.subtitle = title.isEmpty ? "" : app
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: id, content: c, trigger: nil))
     }
 

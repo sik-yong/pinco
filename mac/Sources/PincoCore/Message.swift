@@ -4,7 +4,9 @@ import Foundation
 public enum Inbound: Equatable {
     /// relink: Galaxy가 이 링크에서 서비스를 다시 등록했으니 연결을 한 번 새로 맺어 달라는 요청.
     /// code: Galaxy가 등록 중일 때 두 화면에서 비교할 6자리 숫자. 등록이 끝난 상대에게는 없다.
-    case hello(app: String, relink: Bool, code: String?)
+    /// missed: 연결이 없거나 밀려서 Galaxy가 보내지 못한 알림 수. 내용은 오지 않는다.
+    case hello(app: String, relink: Bool, code: String?, missed: Int = 0)
+    case notify(app: String, title: String, body: String)
     case dummy(seq: Int64, ts: Int64, body: String)
 
     /// epoch ms 허용 범위(1970~9999년). 이 안에서는 시각끼리 빼도 overflow가 없다.
@@ -30,7 +32,16 @@ public enum Inbound: Equatable {
                       digits.utf8.allSatisfy({ (48...57).contains($0) }) else { return nil }
                 code = digits
             }
-            self = .hello(app: app, relink: relink, code: code)
+            var missed = 0
+            if let value = obj["missed"] {
+                guard let n = integer(value), (1...Int64(Int32.max)).contains(n) else { return nil }
+                missed = Int(n)
+            }
+            self = .hello(app: app, relink: relink, code: code, missed: missed)
+        case "NOTIFY":
+            guard let app = obj["app"] as? String, !app.isEmpty,
+                  let title = obj["title"] as? String, let body = obj["body"] as? String else { return nil }
+            self = .notify(app: app, title: title, body: body)
         case "DUMMY":
             guard let seq = integer(obj["seq"]), seq >= 1, let body = obj["body"] as? String else { return nil }
             self = .dummy(seq: seq, ts: ts, body: body)

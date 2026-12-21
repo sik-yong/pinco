@@ -21,6 +21,7 @@ import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
+import android.service.notification.NotificationListenerService
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -81,6 +82,10 @@ class PeripheralService : Service() {
     private val expireAssembly = Runnable { receiving = null }
     private var outgoing: OutboundMessage? = null
     private var batch: SendBatch? = null
+    private val queue = ArrayDeque<Outgoing>()
+    private var missed = 0                               // 연결이 없거나 밀려서 보내지 못한 알림 수. 내용은 두지 않는다
+    private var reported = 0                             // 지금 보내는 HELLO에 적은 missed. 수신이 확인되면 뺀다
+    private var notifying = false                        // 지금 보내는 메시지가 NOTIFY인지
     private var stopReason: String? = null
 
     private data class SendBatch(val count: Int, val body: String, var remaining: Int = count)
@@ -138,21 +143,23 @@ class PeripheralService : Service() {
         }
         withPermission {
             getSystemService(NotificationManager::class.java).createNotificationChannel(
-                NotificationChannel(CHANNEL_ID, "Pinco BLE PoC", NotificationManager.IMPORTANCE_LOW),
+                NotificationChannel(CHANNEL_ID, "연결 유지", NotificationManager.IMPORTANCE_LOW),
             )
             val openActivity = PendingIntent.getActivity(
                 this, 0, Intent(this, MainActivity::class.java), PendingIntent.FLAG_IMMUTABLE,
             )
             val notification = Notification.Builder(this, CHANNEL_ID)
                 .setSmallIcon(android.R.drawable.stat_sys_data_bluetooth)
-                .setContentTitle("Pinco BLE PoC")
-                .setContentText("더미 데이터 연결 시험")
+                .setContentTitle("Mac 연결 켜짐")
+                .setContentText("선택한 앱의 새 알림을 Mac으로 보냅니다.")
                 .setContentIntent(openActivity)
                 .setOngoing(true)
                 .build()
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
             PocStatus.running = true
-            PocStatus.update("테스트 준비 중")
+            active = this
+            NotificationListenerService.requestRebind(NotificationRelay.component(this))
+            PocStatus.update("연결 준비 중")
             if (owner == null) {
                 registerUntil = SystemClock.elapsedRealtime() + REGISTER_MS
                 main.postDelayed(expireRegistration, REGISTER_MS)
@@ -436,6 +443,9 @@ class PeripheralService : Service() {
                     val code = "%06d".format(Locale.ROOT, SecureRandom().nextInt(1_000_000))
                     hello.put("code", code)
                     PocStatus.code = code
+                } else if (missed > 0) {
+                    hello.put("missed", missed)
+                    reported = missed
                 }
                 PocStatus.update(
                     when {
@@ -501,7 +511,7 @@ class PeripheralService : Service() {
             if (request != null && acknowledged) {
                 batch = request
                 PocStatus.note("더미 전송 시작 · ${request.count}건")
-                sendNextDummy(gatt, device)
+                sendNext(gatt, device)
             }
         }
 
@@ -518,8 +528,11 @@ class PeripheralService : Service() {
                 sendNextFrame(gatt, device, message)
             } else {
                 outgoing = null
+                missed -= reported
+                reported = 0
+                notifying = false
                 if (finalizing) saveRegistration(device) else finishRegistration()
-                sendNextDummy(gatt, device)
+                sendNext(gatt, device)
             }
         }
     }
@@ -591,6 +604,48 @@ class PeripheralService : Service() {
     private fun message(type: String): JSONObject =
         JSONObject().put("v", 1).put("t", type).put("ts", System.currentTimeMillis())
 
+    /** 연결되어 있으면 보내고, 아니면 개수만 센다. 끊긴 동안의 알림은 보관하지도 다시 보내지도 않는다. */
+    internal fun offer(notification: Outgoing) {
+        if (owner == null) return
+        val gatt = server
+        val device = peer
+        if (gatt == null || device == null || closingPeer || refreshedLink == device || queue.size == MAX_QUEUE) {
+            missed++
+            return
+        }
+        queue.addLast(notification)
+        withPermission { sendNext(gatt, device) }
+    }
+
+    private fun sendNext(gatt: BluetoothGattServer, device: BluetoothDevice) {
+        if (outgoing != null || closingPeer || PocStatus.code != null) return
+        // 기다리는 사이 선택을 해제한 앱의 알림은 보내지 않는다.
+        val chosen = if (queue.isEmpty()) emptySet() else NotificationRelay.chosen(this)
+        queue.removeAll { it.source !in chosen }
+        val next = queue.removeFirstOrNull() ?: return sendNextDummy(gatt, device)
+        notifying = true
+        sendMessage(gatt, device, notifyMessage(next))
+    }
+
+    /** 앱 이름과 제목을 먼저 넣고, 남는 자리에 맞춰 본문 끝을 자른다. */
+    private fun notifyMessage(n: Outgoing): JSONObject {
+        val json = JSONObject().put("v", 1).put("t", "NOTIFY").put("ts", n.postedAt)
+            .put("app", cut(n.app, 60)).put("title", cut(n.title, 120))
+        var body = cut(n.body, MAX_MESSAGE_SIZE)
+        while (true) {
+            val excess = json.put("body", body).toString().toByteArray(Charsets.UTF_8).size - MAX_MESSAGE_SIZE
+            if (excess <= 0) return json
+            // 글자당 최대 6바이트(JSON escape)이므로 넘친 만큼을 여러 번에 나눠 줄인다.
+            body = cut(body, body.length - excess / 6 - 1)
+        }
+    }
+
+    private fun cut(text: String, length: Int): String {
+        if (text.length <= length) return text
+        val end = if (text[length - 1].isHighSurrogate()) length - 1 else length
+        return text.substring(0, end - 1).trimEnd { it.isHighSurrogate() } + "…"
+    }
+
     private fun sendNextDummy(gatt: BluetoothGattServer, device: BluetoothDevice) {
         val request = batch ?: return
         if (request.remaining == 0) {
@@ -625,6 +680,7 @@ class PeripheralService : Service() {
         closingPeer = true
         clearCode()
         clearAssembly()
+        dropQueue()
         outgoing = null
         batch = null
         PocStatus.note(reason)
@@ -637,8 +693,16 @@ class PeripheralService : Service() {
         closingPeer = false
         clearCode()
         clearAssembly()
+        dropQueue()
         outgoing = null
         batch = null
+    }
+
+    private fun dropQueue() {
+        missed += queue.size + if (notifying) 1 else 0
+        notifying = false
+        reported = 0
+        queue.clear()
     }
 
     private fun releaseSubscription() {
@@ -697,7 +761,9 @@ class PeripheralService : Service() {
         closeServer()
         stopForeground(STOP_FOREGROUND_REMOVE)
         PocStatus.running = false
-        PocStatus.update(stopReason ?: "테스트 중지됨")
+        active = null
+        NotificationListenerService.requestUnbind(NotificationRelay.component(this))
+        PocStatus.update(stopReason ?: "꺼짐")
         super.onDestroy()
     }
 
@@ -711,6 +777,10 @@ class PeripheralService : Service() {
         private const val REGISTER_FAILED = "Mac을 등록하지 못했습니다. Mac과 휴대폰에서 등록을 다시 시작하세요."
         private const val UNPAIRED = "Mac과의 페어링이 지워져 등록을 해제했습니다."
         private const val REGISTER_MS = 120_000L
+        /** 실행 중인 서비스. 알림 리스너와 같은 프로세스의 주 스레드에서만 쓴다. */
+        internal var active: PeripheralService? = null
+            private set
+        private const val MAX_QUEUE = 20
         private const val BOOST_MS = 30_000
         private const val LAST_MAC = "last_mac"
         private var nextId = 0

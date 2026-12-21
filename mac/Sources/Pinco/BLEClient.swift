@@ -24,6 +24,8 @@ final class BLEClient: NSObject, ObservableObject {
     @Published private(set) var batch: Batch?
 
     var onDummy: ((Int64, String) -> Void)?
+    var onNotify: ((_ app: String, _ title: String, _ body: String) -> Void)?
+    @Published private(set) var missed = 0  // 지난 연결 뒤로 Galaxy가 보내지 못한 알림 수
     var onCode: ((String?) -> Void)?   // 등록 확인 창을 연다. nil이면 닫는다
     var onUnregister: (() -> Void)?
     var onRegisterFailed: ((_ owned: Bool) -> Void)?   // owned: Galaxy에 이미 등록된 Mac이 있다
@@ -246,7 +248,7 @@ final class BLEClient: NSObject, ObservableObject {
 
     private func handle(_ data: Data) {
         switch (state, Inbound(data)) {
-        case (.handshaking, .hello(let app, let relink, let code)):
+        case (.handshaking, .hello(let app, let relink, let code, let missed)):
             timer?.invalidate()
             if relink {
                 reusedLink = true  // 정리 중인 옛 링크를 다시 쓰지 않고 반드시 스캔한다
@@ -267,11 +269,12 @@ final class BLEClient: NSObject, ObservableObject {
             }
             // 등록한 Galaxy가 다시 등록을 요구하면 저쪽 등록이 지워진 것이다.
             if code != nil { return unregister("Galaxy에서 등록이 해제됨") }
+            self.missed = missed
             state = .connected
             note("연결됨 (Galaxy \(app))")
         case (.handshaking, _):
             reconnectLater("잘못된 첫 메시지")
-        case (.confirming, .hello(let app, false, nil)) where macConfirmed:
+        case (.confirming, .hello(let app, false, nil, _)) where macConfirmed:
             guard let p = target else { return }
             guard Date() < registerUntil else { return failRegistration(.unregistered, "등록 시간이 지남") }
             registered = p.identifier
@@ -281,6 +284,8 @@ final class BLEClient: NSObject, ObservableObject {
             macConfirmed = false
             state = .connected
             note("등록 완료 (Galaxy \(app))")
+        case (.connected, .notify(let app, let title, let body)):
+            onNotify?(app, title, body)
         case (.connected, .dummy(let seq, let ts, let body)):
             if var b = batch, !b.finished {
                 b.record(seq: seq, latencyMs: epochMs() - ts)

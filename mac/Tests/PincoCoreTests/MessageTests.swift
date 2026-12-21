@@ -16,6 +16,17 @@ final class MessageTests: XCTestCase {
                        .dummy(seq: 7, ts: 1797559200000, body: "한🙂"))
     }
 
+    func testNotify() {
+        XCTAssertEqual(parse(#"{"v":1,"t":"NOTIFY","ts":1,"app":"메시지","title":"","body":"줄\n🙂"}"#),
+                       .notify(app: "메시지", title: "", body: "줄\n🙂"))
+        XCTAssertNil(parse(#"{"v":1,"t":"NOTIFY","ts":1,"app":"","title":"a","body":"b"}"#))
+        XCTAssertNil(parse(#"{"v":1,"t":"NOTIFY","ts":1,"app":"a","title":"b"}"#))
+        XCTAssertEqual(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","missed":3}"#), .hello(app: "x", relink: false, code: nil, missed: 3))
+        for bad in ["0", "-1", "true", "1.5", "99999999999"] {
+            XCTAssertNil(parse(#"{"v":1,"t":"HELLO","ts":1,"app":"x","missed":\#(bad)}"#), bad)
+        }
+    }
+
     func testBoolAndFloatAreNotIntegers() {
         XCTAssertNil(parse(#"{"v":true,"t":"HELLO","ts":1,"app":"x"}"#))
         XCTAssertNil(parse(#"{"v":1,"t":"DUMMY","ts":1,"seq":true,"body":""}"#))

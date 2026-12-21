@@ -2,5 +2,6 @@
     <style name="PincoTheme" parent="android:style/Theme.Material.Light.NoActionBar">
         <item name="android:windowLightStatusBar">true</item>
         <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:colorAccent">@android:color/system_accent1_600</item>
     </style>
 </resources>

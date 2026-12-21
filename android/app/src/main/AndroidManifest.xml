@@ -5,9 +5,17 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_CONNECTED_DEVICE" />
 
+    <!-- 알림을 보낼 앱을 고르는 목록에 필요한 만큼만 본다. -->
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:allowBackup="false"
-        android:label="Pinco PoC"
+        android:label="Pinco"
         android:theme="@style/PincoTheme">
         <activity android:name=".MainActivity" android:exported="true">
             <intent-filter>
@@ -15,6 +23,24 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <activity android:name=".AppsActivity" android:exported="false" />
+        <service
+            android:name=".NotificationRelay"
+            android:exported="true"
+            android:label="Pinco"
+            android:permission="android.permission.BIND_NOTIFICATION_LISTENER_SERVICE">
+            <intent-filter>
+                <action android:name="android.service.notification.NotificationListenerService" />
+            </intent-filter>
+            <!-- 소리나 배너가 있는 알림만 받는다. 나머지는 시스템이 거르므로 앱이 깨어나지 않는다. -->
+            <meta-data
+                android:name="android.service.notification.default_filter_types"
+                android:value="conversations|alerting" />
+            <!-- 연결을 켰을 때만 앱이 직접 바인딩을 요청한다. -->
+            <meta-data
+                android:name="android.service.notification.default_autobind_listenerservice"
+                android:value="false" />
+        </service>
         <service
             android:name=".PeripheralService"
             android:exported="false"

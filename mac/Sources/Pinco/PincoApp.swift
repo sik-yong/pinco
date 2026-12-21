@@ -133,8 +133,9 @@ struct PincoMenu: View {
             ForEach(Array(ble.log.enumerated()), id: \.offset) { Text($0.element) }
         }
         Toggle("Mac에서 알림 받기", isOn: $notifier.enabled)
+        Button("받은 메시지 보기") { notifier.show() }.disabled(notifier.items.isEmpty)
         // 원본은 휴대폰에 남으므로 확인을 묻지 않는다.
-        Button("지금 모두 지우기") { notifier.clear() }.disabled(notifier.isEmpty)
+        Button("지금 모두 지우기") { notifier.clear() }.disabled(notifier.items.isEmpty)
         Divider()
         if ble.refused {
             Button("다시 연결") { ble.retry() }

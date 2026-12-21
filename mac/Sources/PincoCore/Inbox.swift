@@ -1,11 +1,14 @@
+import Foundation
+
 /// 받은 본문의 임시 보관함. 프로세스 메모리에만 있다.
 /// 처음 연 뒤 5분, 열지 않으면 받은 뒤 1시간에 지우고, 최대 20건을 둔다.
 /// 시계를 바꾸거나 Mac이 잠자도 기한이 밀리지 않도록 잠자는 시간도 세는 ContinuousClock을 쓴다.
 public struct Inbox {
     public typealias Instant = ContinuousClock.Instant
 
-    public struct Item: Equatable {
+    public struct Item: Identifiable {
         public let id: String, app: String, title: String, body: String
+        public let received = Date()  // 표시용. 만료 계산에는 쓰지 않는다
         public fileprivate(set) var expires: Instant
         fileprivate var opened = false
     }

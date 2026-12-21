@@ -3,7 +3,7 @@ import PincoCore
 import SwiftUI
 import UserNotifications
 
-/// 알림 카드에 "[앱]제목"과 내용을 보여 주고, 클릭하면 작은 창에 전체를 보여 준다.
+/// 알림 카드에 "[앱]제목"과 내용을 보여 주고, 클릭하면 아직 지우지 않은 메시지 목록에서 그 메시지를 연다.
 /// 카드 내용은 macOS 알림 센터에도 저장되므로 Inbox에서 지울 때 카드도 함께 지운다.
 final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelegate, NSWindowDelegate {
     @Published var enabled = UserDefaults.standard.bool(forKey: "notify") {
@@ -15,11 +15,15 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
             }
         }
     }
-    @Published private(set) var isEmpty = true
+    @Published private(set) var items: [Inbox.Item] = []  // 최신순
+    /// 연 메시지. 클릭, Return, 알림 클릭으로만 바뀐다.
+    @Published private(set) var selection: String?
+    /// 목록에서 강조한 줄. 화살표 키나 SwiftUI가 스스로 바꿀 수 있으므로 강조만 하고 열지 않는다.
+    @Published var highlight: String?
+    @Published private(set) var gone = false  // 고른 메시지가 이미 지워졌다
     private var inbox = Inbox()
     private var timer: Timer?      // 가장 이른 만료 하나만. 보관 중인 본문이 없으면 없다
     private var window: NSWindow?
-    private var shown: String?     // 창에 본문이 보이는 알림
     private var cards: Set<String> = []  // 알림 센터에 올린 것 중 아직 지우지 않은 것
     private var systemAsleep = false
     private var screenAsleep = false
@@ -75,17 +79,23 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
         UNUserNotificationCenter.current().removeDeliveredNotifications(withIdentifiers: ids)
     }
 
-    /// 만료된 본문을 지우고, 보이던 것이 지워졌으면 창을 닫고, 다음 만료를 예약한다.
+    /// 만료된 본문을 지우고, 남은 것이 없으면 창을 닫고, 다음 만료를 예약한다.
     private func refresh() {
         let now = ContinuousClock.now
         inbox.purge(now)
-        let gone = cards.subtracting(inbox.items.map(\.id))
-        if !gone.isEmpty {
-            cards.subtract(gone)
-            removeCards(Array(gone))
+        let old = cards.subtracting(inbox.items.map(\.id))
+        if !old.isEmpty {
+            cards.subtract(old)
+            removeCards(Array(old))
         }
-        if let shown, !inbox.items.contains(where: { $0.id == shown }) { hide() }
-        if isEmpty != inbox.items.isEmpty { isEmpty = inbox.items.isEmpty }
+        let hadItems = !items.isEmpty
+        items = inbox.items.reversed()
+        if let selection, !items.contains(where: { $0.id == selection }) {
+            self.selection = nil
+            gone = true
+        }
+        if let highlight, !items.contains(where: { $0.id == highlight }) { self.highlight = nil }
+        if hadItems, items.isEmpty { hide() }
         timer?.invalidate()
         timer = inbox.nextExpiry.map { next in
             let t = Timer(timeInterval: seconds(now.duration(to: next)), repeats: false) { [weak self] _ in self?.refresh() }
@@ -95,6 +105,8 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
     }
 
     private func seconds(_ d: Duration) -> TimeInterval { d / .seconds(1) }
+
+    func deletes(_ item: Inbox.Item) -> Date { Date(timeIntervalSinceNow: seconds(ContinuousClock.now.duration(to: item.expires))) }
 
     func userNotificationCenter(_ c: UNUserNotificationCenter, willPresent n: UNNotification,
                                 withCompletionHandler done: @escaping (UNNotificationPresentationOptions) -> Void) {
@@ -109,37 +121,52 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
         DispatchQueue.main.async {
             // 누른 뒤 잠자기나 세션 전환으로 창을 닫았다면 늦게 다시 열지 않는다.
             guard !self.systemAsleep, !self.screenAsleep, !self.away, clicked > self.hiddenAt else { return }
-            self.open(id)
+            self.show(id)
         }
         done()
     }
 
-    // MARK: 본문 창
+    // MARK: 메시지 창
 
-    private func open(_ id: String) {
-        let now = ContinuousClock.now
-        let item = inbox.open(id, now: now)
+    /// 누른 메시지를 연다. 이 순간이 처음 연 시각이 된다.
+    func read(_ id: String) {
+        selection = id
+        highlight = id
+        gone = inbox.open(id, now: .now) == nil
+        // 목록에서 읽은 것도 알림 센터에 읽지 않은 것처럼 남기지 않는다.
+        cards.remove(id)
+        removeCards([id])
         refresh()
-        shown = item?.id
+    }
+
+    /// 메뉴에서는 id 없이 목록만 연다.
+    func show(_ id: String? = nil) {
+        refresh()
+        if let id {
+            if items.contains(where: { $0.id == id }) { read(id) } else { selection = nil; gone = true }
+        } else if items.isEmpty {
+            return  // 메뉴를 누르는 사이 모두 만료됐다
+        }
         let w = window ?? makeWindow()
-        w.title = item.map { $0.app.isEmpty ? "Pinco" : $0.app } ?? "Pinco"
-        let view = NSHostingView(rootView: MessageView(
-            item: item, deletes: item.map { Date(timeIntervalSinceNow: seconds(now.duration(to: $0.expires))) }))
-        view.sizingOptions = []  // 내용에 따라 창 크기를 바꾸지 않고 사용자가 정한 크기를 지킨다
-        w.contentView = view
         NSApp.activate()
         w.makeKeyAndOrderFront(nil)
     }
 
     private func makeWindow() -> NSWindow {
         // HIG windows.md: 시스템 창을 그대로 쓴다. 잠깐 보는 창이라 최소화는 두지 않는다.
-        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 360, height: 220),
-                         styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: true)
-        w.contentMinSize = NSSize(width: 280, height: 160)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 580, height: 340),
+                         styleMask: [.titled, .closable, .resizable, .fullSizeContentView], backing: .buffered, defer: true)
+        w.title = "받은 메시지"
+        w.contentMinSize = NSSize(width: 480, height: 260)
         w.isReleasedWhenClosed = false
         w.isRestorable = false  // 창 내용이 저장된 앱 상태로 디스크에 남지 않게 한다
         w.delegate = self
+        let view = NSHostingView(rootView: MessagesView(notifier: self))
+        view.sizingOptions = []  // 내용에 따라 창 크기를 바꾸지 않고 사용자가 정한 크기를 지킨다
+        view.sceneBridgingOptions = .all
+        w.contentView = view
         w.center()
+        w.setFrameAutosaveName("messages")  // 위치와 크기만 기억한다
         window = w
         return w
     }
@@ -164,35 +191,74 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
 
     /// 사용자가 닫든 앱이 닫든 화면에 있던 본문도 놓아준다.
     func windowWillClose(_ n: Notification) {
-        shown = nil
         window?.contentView = nil
+        window = nil
+        selection = nil
+        highlight = nil
+        gone = false
     }
 }
 
-struct MessageView: View {
-    let item: Inbox.Item?
-    let deletes: Date?
+/// 왼쪽은 목록, 오른쪽은 고른 메시지. 목록만 보면 삭제 기한이 바뀌지 않으므로 목록에는 내용을 넣지 않는다.
+struct MessagesView: View {
+    @ObservedObject var notifier: Notifier
 
     var body: some View {
-        Group {
-            if let item, let deletes {
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        VStack(alignment: .leading, spacing: 2) {
-                            if !item.title.isEmpty { Text(item.title).font(.headline).textSelection(.enabled) }
-                            // 남은 시간을 매초 다시 그리지 않도록 시각으로 적는다.
-                            Text("\(deletes.formatted(date: .omitted, time: .shortened))에 자동으로 지워짐")
-                                .font(.subheadline).foregroundStyle(.secondary)
-                        }
-                        Text(item.body).font(.body).textSelection(.enabled)
-                    }
-                    .frame(maxWidth: .infinity, alignment: .leading).padding(20)
-                }
-            } else {
-                ContentUnavailableView("지워진 메시지", systemImage: "clock.badge.xmark",
-                                       description: Text("휴대폰에서 확인하세요."))
+        NavigationSplitView {
+            // 화살표 키는 강조만 옮기고, 클릭·Return·더블클릭에서 연다.
+            List(notifier.items, selection: $notifier.highlight) { item in
+                row(item).onTapGesture { notifier.read(item.id) }  // 누른 그 줄만 연다
             }
+            .contextMenu(forSelectionType: String.self, menu: { _ in }) { ids in
+                if let id = ids.first { notifier.read(id) }
+            }
+            .navigationSplitViewColumnWidth(min: 160, ideal: 200, max: 280)
+        } detail: {
+            detail.navigationTitle("받은 메시지")
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
+
+    private func row(_ item: Inbox.Item) -> some View {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(item.title.isEmpty ? item.app : item.title).font(.headline)
+                    Text(line(item.title.isEmpty ? "" : item.app, item.received.formatted(date: .omitted, time: .shortened)))
+                        .font(.subheadline).foregroundStyle(.secondary)
+                }
+                .lineLimit(1)
+                .padding(.vertical, 2)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())  // 글자가 없는 곳을 눌러도 연다
+                .accessibilityElement(children: .combine)
+                .accessibilityAction { notifier.read(item.id) }
+    }
+
+    @ViewBuilder private var detail: some View {
+        if notifier.highlight == notifier.selection, let item = notifier.items.first(where: { $0.id == notifier.selection }) {
+            ScrollView {
+                VStack(alignment: .leading, spacing: 12) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.title.isEmpty ? item.app : item.title).font(.headline).textSelection(.enabled)
+                        // 남은 시간을 매초 다시 그리지 않도록 시각으로 적는다.
+                        Text(line(item.title.isEmpty ? "" : item.app,
+                                  "\(notifier.deletes(item).formatted(date: .omitted, time: .shortened))에 자동으로 지워짐"))
+                            .font(.subheadline).foregroundStyle(.secondary)
+                    }
+                    Text(item.body).font(.body).textSelection(.enabled)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading).padding(20)
+            }
+            .id(item.id)  // 다른 메시지를 고르면 맨 위부터 보여 준다
+        } else if notifier.highlight != nil, notifier.highlight != notifier.selection {
+            ContentUnavailableView("Return 키를 누르면 열립니다", systemImage: "message",
+                                   description: Text("연 메시지는 5분 뒤 지워집니다."))
+        } else if notifier.gone {
+            ContentUnavailableView("지워진 메시지", systemImage: "clock.badge.xmark",
+                                   description: Text("휴대폰에서 확인하세요."))
+        } else {
+            ContentUnavailableView("메시지를 선택하세요", systemImage: "message",
+                                   description: Text("연 메시지는 5분 뒤 지워집니다."))
+        }
+    }
+
+    private func line(_ app: String, _ rest: String) -> String { app.isEmpty ? rest : "\(app) · \(rest)" }
 }

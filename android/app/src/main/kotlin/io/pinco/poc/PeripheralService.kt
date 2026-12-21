@@ -101,7 +101,17 @@ class PeripheralService : Service() {
             if (intent.action == BluetoothDevice.ACTION_BOND_STATE_CHANGED) {
                 val device = intent.getParcelableExtra(BluetoothDevice.EXTRA_DEVICE, BluetoothDevice::class.java)
                 val bond = intent.getIntExtra(BluetoothDevice.EXTRA_BOND_STATE, BluetoothDevice.ERROR)
-                if (bond == BluetoothDevice.BOND_NONE && device != null && device.address == owner) unregister(UNPAIRED)
+                // 다시 암호화·재페어링하는 동안 Android가 BOND_NONE을 잠깐 알리므로(실기기 확인) 등록 삭제만 잠시 뒤 다시 확인한다.
+                // 지금 세션과 대기 전송은 바로 끊고, 새 보호 구독과 AUTH를 거친 뒤에만 다시 보낸다.
+                if (bond == BluetoothDevice.BOND_NONE && device != null && device.address == owner) {
+                    val gatt = server
+                    val current = peer
+                    if (gatt != null && current?.address == device.address && !closingPeer) {
+                        withPermission { disconnect(gatt, current, "Mac 페어링 상태 확인 중") }
+                    }
+                    main.removeCallbacks(recheckBond)
+                    main.postDelayed(recheckBond, 5_000)
+                }
                 return
             }
             if (intent.action != BluetoothAdapter.ACTION_STATE_CHANGED) return

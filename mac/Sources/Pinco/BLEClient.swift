@@ -103,12 +103,14 @@ final class BLEClient: NSObject, ObservableObject {
 
     /// 확인되지 않은 신호이므로 등록과 받은 본문을 지우지 않고 연결만 멈춘다.
     private func refuse(_ reason: String) {
+        if onCandidate { return dropCandidate(reason) }
         refused = true
         restart(reason)
     }
 
     func retry() {
         refused = false
+        rejectedCandidates.removeAll()
         restart("다시 연결")
     }
 
@@ -150,8 +152,45 @@ final class BLEClient: NSObject, ObservableObject {
         scan()
     }
 
+    /// macOS가 같은 Galaxy에 새 식별자를 붙이는 경우가 있다(앱 재설치 뒤 확인). 저장한 식별자를 먼저 찾고,
+    /// 10초 안에 안 보이면 다른 식별자의 Pinco 기기도 후보로 시도한다. 진짜인지는 등록한 공개키 서명으로만 판단하고,
+    /// 확인되면 새 식별자를 저장한다. 실패한 후보는 이 후보만 빼고 바로 다음 후보를 찾는다.
+    /// 실패한 후보는 60초 동안만 빠지고, 스캔 중이면 그 시각에 스캔을 다시 시작해 재평가한다.
+    private var widened = false
+    private var stayWidened = false  // 후보 하나가 실패하면 다음 스캔에서 10초를 다시 기다리지 않는다
+    private var rejectedCandidates: [UUID: Date] = [:]  // 후보 식별자 → 다시 시도할 수 있는 시각
     private func allowed(_ p: CBPeripheral) -> Bool {
-        registered.map { $0.id == p.identifier } ?? registering
+        guard let galaxy = registered else { return registering }
+        return p.identifier == galaxy.id || (widened && (rejectedCandidates[p.identifier].map { $0 <= Date() } ?? true))
+    }
+    private var onCandidate: Bool {
+        guard let galaxy = registered, let p = target else { return false }
+        return p.identifier != galaxy.id
+    }
+    private func dropCandidate(_ reason: String) {
+        if let p = target { rejectedCandidates[p.identifier] = Date(timeIntervalSinceNow: 60) }
+        stayWidened = true
+        close("\(reason) → 다른 후보 찾기", scanAfter: 0)
+    }
+    private func widen() {
+        guard state == .scanning, !widened else { return }
+        widened = true
+        note("저장한 식별자로 찾지 못해 다른 후보도 찾음")
+        restartScan()
+    }
+
+    /// 이미 보고된 기기도 다시 보고받도록 스캔을 새로 시작하고, 제외가 끝나는 가장 이른 시각에 한 번 다시 한다.
+    private func restartScan() {
+        guard state == .scanning else { return }
+        rejectedCandidates = rejectedCandidates.filter { $0.value > Date() }
+        central.stopScan()
+        central.scanForPeripherals(withServices: [Self.service])
+        armRejectExpiry()
+    }
+
+    private func armRejectExpiry() {
+        guard let next = rejectedCandidates.values.min() else { return }
+        arm(max(1, next.timeIntervalSinceNow)) { $0.restartScan() }
     }
 
     // MARK: 연결 흐름
@@ -163,13 +202,17 @@ final class BLEClient: NSObject, ObservableObject {
         // 앱이 꺼진 뒤에도 macOS가 링크를 20초 넘게 유지할 수 있다. 그동안 Galaxy는 발견 신호를 보내지
         // 않을 수 있으므로, 이미 연결된 기기가 있으면 스캔 없이 바로 쓴다.
         // 다른 앱이 잡은 링크도 목록에 남으므로, 재사용이 실패한 다음에는 반드시 실제 스캔을 한다.
-        if !reusedLink, let p = central.retrieveConnectedPeripherals(withServices: [Self.service]).first(where: allowed) {
+        widened = stayWidened
+        stayWidened = false
+        let linked = central.retrieveConnectedPeripherals(withServices: [Self.service])
+        if !reusedLink, let p = linked.first(where: { $0.identifier == registered?.id }) ?? linked.first(where: allowed) {
             reusedLink = true
             note("유지된 연결 사용")
             return adopt(p)
         }
         state = .scanning
         central.scanForPeripherals(withServices: [Self.service])
+        if registered != nil { widened ? armRejectExpiry() : arm(10) { $0.widen() } }
     }
 
     private func adopt(_ p: CBPeripheral) {
@@ -182,12 +225,13 @@ final class BLEClient: NSObject, ObservableObject {
         state = .connecting
         central.connect(p)
         // 30초 안에 안 붙으면 Galaxy 주소가 바뀌었을 수 있으니 대상을 버리고 스캔한다.
-        arm(30) { $0.close("30초 내 연결 안 됨 → 다시 찾기", scanAfter: 0) }
+        arm(30) { $0.onCandidate ? $0.dropCandidate("30초 내 연결 안 됨") : $0.close("30초 내 연결 안 됨 → 다시 찾기", scanAfter: 0) }
     }
 
     /// 오류 뒤 재연결. 승인 대기 등으로 반복 실패해도 즉시 재시도하지 않도록 간격을 늘린다.
     private func reconnectLater(_ reason: String) {
         guard target != nil else { return }
+        if onCandidate { return dropCandidate(reason) }
         let delay = retryDelay
         retryDelay = min(retryDelay * 2, 60)
         close("\(reason) → \(Int(delay))초 후 재시도", scanAfter: delay)
@@ -329,7 +373,13 @@ final class BLEClient: NSObject, ObservableObject {
                 registering = false
                 offeredKey = nil
             }
+            if let galaxy = registered, let p = target, galaxy.id != p.identifier {
+                registered = Galaxy(id: p.identifier, key: galaxy.key)
+                UserDefaults.standard.set(p.identifier.uuidString, forKey: "galaxy")
+                note("Galaxy 식별자 갱신")
+            }
             timer?.invalidate()
+            rejectedCandidates.removeAll()
             retryDelay = 2
             reusedLink = false
             relinked = false

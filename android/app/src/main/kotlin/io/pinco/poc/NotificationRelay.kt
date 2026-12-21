@@ -43,8 +43,7 @@ class NotificationRelay : NotificationListenerService() {
         val hash = listOf(title, body, message?.timestamp).hashCode()
         if (seen.put(sbn.key, hash) == hash) return
 
-        // 송신 기기 인증을 마칠 때까지 실제 알림의 보낸 사람과 본문은 폰 밖으로 보내지 않는다.
-        service.offer(Outgoing(name, label(name), "새 알림", "보안 확인을 마치면 여기에 내용이 표시됩니다.", sbn.postTime))
+        service.offer(Outgoing(name, label(name), title, body, sbn.postTime))
     }
 
     override fun onNotificationRemoved(sbn: StatusBarNotification) {

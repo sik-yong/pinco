@@ -137,8 +137,6 @@ class MainActivity : Activity() {
         layout.addRow(macCard, top = 28)
 
         layout.addRow(card(row("최근 기록", null) { showLog() }), top = 28)
-        layout.addRow(text("시험 단계라 앱 이름만 보내고 알림 내용은 보내지 않습니다.", 13f, color = R.color.pinco_secondary)
-            .apply { setPadding(dp(12), 0, dp(12), 0) }, top = 16)
         screen.addView(layout)
         setContentView(screen)
     }

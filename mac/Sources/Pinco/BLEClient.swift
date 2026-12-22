@@ -54,6 +54,7 @@ final class BLEClient: NSObject, ObservableObject {
     private var closing: CBPeripheral?
     private var scanDelay: TimeInterval = 0   // 정리가 끝난 뒤 스캔까지 기다릴 시간
     private var reusedLink = false            // 유지된 연결을 쓴 뒤 HELLO 성공이나 스캔 발견 전까지 true
+    private var directTried = false           // 저장 식별자로 직접(대기) 연결을 이미 시도함. HELLO 성공이나 스캔 발견 전까지 true
     private var discovering: CBService?       // 특성 탐색을 요청한 서비스. 이 객체의 응답만 한 번 받는다
     private var rediscovered = false          // 같은 링크에서 서비스를 다시 읽었는지 (링크당 한 번)
     private var relinked = false              // 새 연결 요청을 즉시 따른 뒤 정상 HELLO를 받기 전까지 true
@@ -149,6 +150,7 @@ final class BLEClient: NSObject, ObservableObject {
         central.stopScan()
         timer?.invalidate()
         reusedLink = false
+        directTried = false
         scan()
     }
 
@@ -210,6 +212,16 @@ final class BLEClient: NSObject, ObservableObject {
             note("유지된 연결 사용")
             return adopt(p)
         }
+        // 잠자기 뒤 macOS가 링크를 유지해도 위 목록이 비는 경우가 있다(실기기 확인). 그때 Galaxy는 구독 중이라
+        // 여겨 발견 신호를 멈추므로 스캔으로는 찾지 못한다. 저장한 식별자로 직접 연결하면 남은 링크나 신호에 붙는다.
+        // 이미 직접 연결을 시도했으면(끊긴 뒤 대기 연결 포함) 건너뛰고 실제 스캔을 한다.
+        if !reusedLink, !directTried, let id = registered?.id, let p = central.retrievePeripherals(withIdentifiers: [id]).first {
+            directTried = true
+            note("유지 연결 \(linked.count)개 → 등록한 Galaxy에 직접 연결 시도")
+            return adopt(p)
+        }
+        // 유지된 연결을 쓰지 않은 이유를 남긴다(식별자 원문 없이).
+        note("유지 연결 \(linked.count)개, 등록 식별자 \(linked.contains { $0.identifier == registered?.id } ? "있음" : "없음"), 재사용 건너뜀=\(reusedLink) → 스캔")
         state = .scanning
         central.scanForPeripherals(withServices: [Self.service])
         if registered != nil { widened ? armRejectExpiry() : arm(10) { $0.widen() } }
@@ -382,6 +394,7 @@ final class BLEClient: NSObject, ObservableObject {
             rejectedCandidates.removeAll()
             retryDelay = 2
             reusedLink = false
+            directTried = false
             relinked = false
             self.missed = missed
             state = .connected
@@ -404,7 +417,12 @@ final class BLEClient: NSObject, ObservableObject {
         let f = DateFormatter()
         f.dateFormat = "HH:mm:ss"
         log = Array((log + ["\(f.string(from: Date()))  \(s)"]).suffix(5))
-        Self.logger.info("\(s, privacy: .public)")  // 상태 문구만 남긴다. 알림 내용은 여기로 오지 않는다
+        Self.logger.notice("\(s, privacy: .public)")  // 상태 문구만 남긴다(알림 내용 없음). 잠자기 뒤 문제를 볼 수 있게 디스크에 남는 notice로 쓴다
+    }
+
+    /// 디스크에 남는 기록에는 자유 형식 설명 대신 오류 종류와 번호만 쓴다.
+    private static func code(_ error: Error?) -> String? {
+        error.map { let e = $0 as NSError; return "\(e.domain) \(e.code)" }
     }
 
     private func epochMs() -> Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
@@ -432,6 +450,7 @@ extension BLEClient: CBCentralManagerDelegate {
         guard state == .scanning, target == nil, allowed(p) else { return }
         c.stopScan()
         reusedLink = false
+        directTried = false
         note("Galaxy 발견 (RSSI \(rssi))")
         adopt(p)
     }
@@ -448,7 +467,7 @@ extension BLEClient: CBCentralManagerDelegate {
     func centralManager(_ c: CBCentralManager, didFailToConnect p: CBPeripheral, error: Error?) {
         if p === closing { return finishClose() }
         guard p === target else { return }
-        reconnectLater("연결 실패: \(error?.localizedDescription ?? "-")")
+        reconnectLater("연결 실패: \(Self.code(error) ?? "-")")
     }
 
     func centralManager(_ c: CBCentralManager, didDisconnectPeripheral p: CBPeripheral, error: Error?) {
@@ -456,7 +475,8 @@ extension BLEClient: CBCentralManagerDelegate {
         guard p === target else { return }
         if state == .connected {
             resetLink()
-            note("끊김: \(error?.localizedDescription ?? "정상 종료") → 범위에 돌아오면 자동 연결")
+            note("끊김: \(Self.code(error) ?? "정상 종료") → 범위에 돌아오면 자동 연결")
+            directTried = !onCandidate  // 같은 저장 식별자에 이미 대기 연결을 건다
             connect(p)  // OS 대기 연결
         } else {
             reconnectLater("연결 확인 전 끊김")  // 즉시 재시도 루프 방지
@@ -506,7 +526,7 @@ extension BLEClient: CBPeripheralDelegate {
                 if registered != nil { return refuse("Galaxy가 등록하지 않은 Mac으로 거절함") }
                 return failRegistration(.ownedElsewhere, "Galaxy에 기존 등록이 있음")
             }
-            return reconnectLater("구독 거절: \(error.localizedDescription)")
+            return reconnectLater("구독 거절: \(Self.code(error) ?? "-")")
         }
         if !ch.isNotifying { return reconnectLater("구독 해제됨") }
         note("구독 성공, Galaxy 응답 대기")
@@ -514,7 +534,7 @@ extension BLEClient: CBPeripheralDelegate {
 
     func peripheral(_ p: CBPeripheral, didUpdateValueFor ch: CBCharacteristic, error: Error?) {
         guard p === target, ch === tx else { return }
-        if let error { return reconnectLater("수신 오류: \(error.localizedDescription)") }
+        if let error { return reconnectLater("수신 오류: \(Self.code(error) ?? "-")") }
         guard let v = ch.value else { return }
         batchTimer?.fireDate = Date(timeIntervalSinceNow: 5)  // 긴 메시지는 조각이 오는 동안 기한을 늘린다
         if let m = reassembler.accept(v) { handle(m) }
@@ -523,7 +543,7 @@ extension BLEClient: CBPeripheralDelegate {
     func peripheral(_ p: CBPeripheral, didWriteValueFor ch: CBCharacteristic, error: Error?) {
         guard p === target, ch === rx else { return }
         if let error {
-            return reconnectLater("요청 거절: \(error.localizedDescription)")
+            return reconnectLater("요청 거절: \(Self.code(error) ?? "-")")
         }
         writeNextFrame()
     }

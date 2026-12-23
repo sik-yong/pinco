@@ -2,19 +2,22 @@
 # Pinco.app 빌드: SwiftPM 컴파일 → 앱 번들 구성 → 로컬 전용 ad-hoc 서명
 set -eu
 cd "$(dirname "$0")"
-STABLE= INSTALL=
+STABLE= INSTALL= ARCHS=
 for arg in "$@"; do
   case "$arg" in
     --poc-stable-id) STABLE=1;;
+    --universal) ARCHS="--arch arm64 --arch x86_64";;  # 배포용: Intel Mac도 실행
     --install) INSTALL=1;;
     *) echo "알 수 없는 옵션: $arg" >&2; exit 2;;
   esac
 done
-swift build -c release --product Pinco
+# shellcheck disable=SC2086
+swift build -c release --product Pinco $ARCHS
+BIN=$(swift build -c release --product Pinco $ARCHS --show-bin-path)
 APP=build/Pinco.app
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS"
-cp .build/release/Pinco "$APP/Contents/MacOS/"
+cp "$BIN/Pinco" "$APP/Contents/MacOS/"
 cp Info.plist "$APP/Contents/"
 mkdir -p "$APP/Contents/Resources"
 cp Resources/* "$APP/Contents/Resources/"  # 앱 아이콘, 메뉴바 아이콘(원본: design/icon/v4a)

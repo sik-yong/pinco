@@ -7,7 +7,7 @@ android {
     compileSdk = 36
 
     defaultConfig {
-        applicationId = "io.pinco.poc"
+        applicationId = "dev.pinco.android"
         minSdk = 34
         targetSdk = 36
         versionCode = 1

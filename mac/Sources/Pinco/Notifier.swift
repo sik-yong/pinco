@@ -146,8 +146,11 @@ final class Notifier: NSObject, ObservableObject, UNUserNotificationCenterDelega
             if items.contains(where: { $0.id == id }) { read(id) } else { selection = nil; gone = true }
         }
         let w = window ?? makeWindow()
-        NSApp.activate()
+        // macOS 14부터 activate()는 앞의 앱이 양보해야 통한다. 거절되면 창이 다른 앱 뒤에 깔려
+        // 안 뜬 것처럼 보이므로(macOS 27.2 재현) 활성화와 별개로 창은 맨 앞에 올린다.
         w.makeKeyAndOrderFront(nil)
+        w.orderFrontRegardless()
+        NSApp.activate()
     }
 
     private func makeWindow() -> NSWindow {

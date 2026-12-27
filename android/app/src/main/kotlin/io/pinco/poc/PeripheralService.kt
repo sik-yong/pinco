@@ -21,6 +21,7 @@ import android.bluetooth.le.AdvertiseCallback
 import android.bluetooth.le.AdvertiseData
 import android.bluetooth.le.AdvertiseSettings
 import android.bluetooth.le.BluetoothLeAdvertiser
+import android.companion.CompanionDeviceManager
 import android.service.notification.NotificationListenerService
 import android.content.BroadcastReceiver
 import android.content.Context
@@ -174,13 +175,8 @@ class PeripheralService : Service() {
             startForeground(1, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
             PocStatus.running = true
             active = this
-            // 연결이 꺼진 동안 시스템이 리스너를 다시 붙이면 "꺼짐" 표시가 남은 채 붙어 있어 알림을 받지 못하고,
-            // rebind도 "이미 연결됨"이라 무시된다. 풀기는 켜짐 상태에서만 실제로 동작하므로 켜고, 풀고, 다시 붙인다.
-            NotificationRelay.component(this).let {
-                NotificationListenerService.requestRebind(it)
-                NotificationListenerService.requestUnbind(it)
-                NotificationListenerService.requestRebind(it)
-            }
+            // 연결이 꺼진 동안 시스템이 리스너를 다시 붙이면 "꺼짐" 표시가 남은 채 붙어 있어 알림을 받지 못한다.
+            NotificationRelay.rebind(this)
             PocStatus.update("연결 준비 중")
             if (owner == null) {
                 registerUntil = SystemClock.elapsedRealtime() + REGISTER_MS
@@ -343,6 +339,9 @@ class PeripheralService : Service() {
     private fun unregister(reason: String) {
         // LAST_MAC은 승인 정보가 아니라 macOS가 기억하는 handle 기록이라 다시 등록할 때 필요하다.
         val removed = prefs.edit().remove(OWNER).remove(OWNER_NAME).commit()
+        // 인증번호를 보여 주던 Companion 연결도 함께 끊는다. Pinco는 Mac 한 대만 등록하므로 모두 지운다.
+        // 실패해도 아래 연결·리스너 정리는 해야 한다.
+        runCatching { getSystemService(CompanionDeviceManager::class.java).run { myAssociations.forEach { disassociate(it.id) } } }
         fail(if (removed) reason else "등록을 해제하지 못했습니다. 다시 시도해 주세요.")
     }
 

@@ -4,8 +4,14 @@ import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
 import android.app.NotificationManager
+import android.companion.AssociationInfo
+import android.companion.AssociationRequest
+import android.companion.BluetoothDeviceFilter
+import android.companion.CompanionDeviceManager
 import android.content.Intent
+import android.content.IntentSender
 import android.content.pm.PackageManager
+import android.os.Build
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.TextUtils
@@ -56,6 +62,7 @@ class MainActivity : Activity() {
     private lateinit var macName: TextView
     private lateinit var appsValue: TextView
     private lateinit var accessRow: View
+    private lateinit var codesRow: View
     private lateinit var macCard: View
     private lateinit var alertsCard: View
     private lateinit var macValue: TextView
@@ -63,6 +70,7 @@ class MainActivity : Activity() {
     private var dialogCode: String? = null
     private val prefs by lazy { getSharedPreferences("ble", MODE_PRIVATE) }
     private val registered get() = prefs.contains(PeripheralService.OWNER)
+    private val companions by lazy { getSystemService(CompanionDeviceManager::class.java) }
     private val renderStatus: () -> Unit = ::render
 
     /// One UI 설정 화면처럼 큰 제목 아래 둥근 카드를 쌓는다. 색은 res/values*/colors.xml의 동적 색을 쓴다.
@@ -119,10 +127,12 @@ class MainActivity : Activity() {
                 ),
             )
         }
+        // Android는 인증번호가 든 알림 본문을 Companion 연결이 없는 앱에는 가린다(Android 15 이상).
+        codesRow = row("인증번호 보내기", text("꺼짐", 15f, color = R.color.pinco_error)) { allowCodes() }
         alertsCard = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(section("알림"))
-            addView(card(appsRow, accessRow), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
+            addView(card(appsRow, accessRow, codesRow), LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(8) })
         }
         layout.addRow(alertsCard, top = 28)
 
@@ -261,9 +271,64 @@ class MainActivity : Activity() {
         val granted = getSystemService(NotificationManager::class.java)
             .isNotificationListenerAccessGranted(NotificationRelay.component(this))
         appsValue.text = if (chosen.isEmpty()) "선택 안 함" else "${chosen.size}개"
-        val needsAccess = if (chosen.isNotEmpty() && !granted) View.VISIBLE else View.GONE
-        accessRow.visibility = needsAccess
-        (accessRow.parent as ViewGroup).run { getChildAt(indexOfChild(accessRow) - 1).visibility = needsAccess }  // 구분선
+        showRow(accessRow, chosen.isNotEmpty() && !granted)
+        // Android 14 이하는 인증번호를 가리지 않고, Companion 기능이 없는 기기는 연결을 만들 수 없다.
+        showRow(codesRow, registered && Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_COMPANION_DEVICE_SETUP) && !hasCompanion())
+    }
+
+    /** 카드 안의 줄과 그 위 구분선을 함께 보이거나 숨긴다. */
+    private fun showRow(row: View, visible: Boolean) {
+        val v = if (visible) View.VISIBLE else View.GONE
+        row.visibility = v
+        (row.parent as ViewGroup).run { getChildAt(indexOfChild(row) - 1).visibility = v }
+    }
+
+    private fun hasCompanion(): Boolean {
+        val mac = prefs.getString(PeripheralService.OWNER, null) ?: return false
+        return companions.myAssociations.any { it.deviceMacAddress?.toString().equals(mac, ignoreCase = true) }
+    }
+
+    /** 등록한 Mac을 Companion 기기로 연결한다. 시스템 승인 창에서 사용자가 허용해야 만들어진다. */
+    private fun allowCodes() {
+        val mac = prefs.getString(PeripheralService.OWNER, null) ?: return
+        val request = AssociationRequest.Builder()
+            .addDeviceFilter(BluetoothDeviceFilter.Builder().setAddress(mac).build())
+            .setSingleDevice(true)
+            .build()
+        val callback = object : CompanionDeviceManager.Callback() {
+            override fun onAssociationPending(sender: IntentSender) {
+                try {
+                    startIntentSenderForResult(sender, REQUEST_COMPANION, null, 0, 0, 0)
+                } catch (_: IntentSender.SendIntentException) {
+                    PocStatus.note("인증번호 보내기를 켜지 못했습니다.")
+                }
+            }
+
+            override fun onAssociationCreated(info: AssociationInfo) {
+                // 승인 창이 열린 사이 등록을 해제했거나 다른 Mac으로 바뀌었으면 늦게 생긴 연결은 지운다.
+                val current = prefs.getString(PeripheralService.OWNER, null)
+                if (current == null || !current.equals(mac, ignoreCase = true) ||
+                    !info.deviceMacAddress?.toString().equals(mac, ignoreCase = true)) {
+                    runCatching { companions.disassociate(info.id) }
+                    render()
+                    return
+                }
+                PocStatus.note("인증번호 보내기 켜짐")
+                // 시스템은 리스너가 붙는 순간에만 신뢰 여부를 판단하므로 다시 붙인다. 꺼져 있으면 켤 때 붙는다.
+                if (PocStatus.running) NotificationRelay.rebind(this@MainActivity)
+                render()
+            }
+
+            override fun onFailure(error: CharSequence?) {
+                PocStatus.note("인증번호 보내기를 켜지 못했습니다.")
+            }
+        }
+        try {
+            companions.associate(request, mainExecutor, callback)
+        } catch (e: RuntimeException) {  // 시스템이 요청 자체를 거절한 경우. 앱이 꺼지지 않게 한다
+            PocStatus.note("인증번호 보내기를 켜지 못했습니다. (${e.javaClass.simpleName})")
+        }
     }
 
     private fun renderCode() {
@@ -325,5 +390,6 @@ class MainActivity : Activity() {
 
     private companion object {
         const val REQUEST_NEARBY_DEVICES = 1
+        const val REQUEST_COMPANION = 2
     }
 }

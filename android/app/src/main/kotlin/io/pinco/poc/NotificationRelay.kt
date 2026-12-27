@@ -65,5 +65,16 @@ class NotificationRelay : NotificationListenerService() {
             context.getSharedPreferences("relay", MODE_PRIVATE).getStringSet(APPS, emptySet()).orEmpty()
 
         fun component(context: Context) = ComponentName(context, NotificationRelay::class.java)
+
+        /**
+         * 리스너를 실제로 풀었다가 다시 붙인다. 연결이 꺼진 동안 붙은 리스너는 rebind만으로는 "이미 연결됨"이라 무시되고,
+         * 시스템은 인증번호를 보여도 되는 앱인지(Companion 연결 여부)를 붙는 순간에만 판단하므로 연결을 만든 뒤에도 쓴다.
+         * 풀기는 켜짐 상태에서만 실제로 동작하므로 켜고, 풀고, 다시 붙인다.
+         */
+        fun rebind(context: Context) = component(context).let {
+            requestRebind(it)
+            requestUnbind(it)
+            requestRebind(it)
+        }
     }
 }
